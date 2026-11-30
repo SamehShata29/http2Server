@@ -1,19 +1,23 @@
-# HTTP/2 Ultra-Low-Latency (ULL) Server — Code Explanation & Guide
+# 5G Core SBI Ultra-Low-Latency (ULL) HTTP/2 Server — Guide
 
-This document explains **what this codebase does**, **how its lock-free, queue-free reactor architecture works**, **how to use it**, and **what callers need to take care of**—mirroring the design of `TcpClient`.
+This document explains how this C++20 Linux HTTP/2 cleartext (`h2c`) server is built for **5G Core Service-Based Interface (SBI)** workloads (3GPP TS 29.500 / TS 29.571), matching the 3-layer architecture of `TcpClient`.
 
 ---
 
-## 1. Big Picture (In Simple Words)
+## 1. Key 5G Core SBI Capabilities
 
-This project is a **direct, lock-free, queue-free HTTP/2 cleartext (`h2c`) server** written in modern C++20 on Linux.
-
-In **HTTP/2**, multiple clients open persistent TCP connections, and each client multiplexes many concurrent requests as odd-numbered **streams** (`Stream 1`, `Stream 3`, `Stream 5`, ...). Each request and response is exchanged as binary **frames** (`HEADERS`, `DATA`, `SETTINGS`, `PING`, `WINDOW_UPDATE`).
-
-`Http2Server` intentionally has **no internal mutexes or application request queues**:
-- A single background `epoll` reactor thread (`TcpServer`) accepts connections and reads raw bytes from all connected clients.
-- Inbound bytes go directly into that connection's `NgHttp2Engine::feedData()`, which reassembles requests in `StreamManager` in $O(1)$ and invokes your synchronous `RequestCallback(ctx, request, response)` on `END_STREAM`.
-- Your populated `Http2Response` is immediately serialized through `NgHttp2Engine::submitResponse()` onto `TcpServer::send()`.
+1. **Dual-Mode Request Execution (Zero-Queue Inline + Lock-Free Deferred Async):**
+   * **Inline Fast Path:** Populate `Http2Response` directly inside `RequestCallback` for zero-queue, zero-lock RAM lookups (e.g., NRF discovery cache, UDM/AUSF vectors).
+   * **Chained NF Async Path:** Call `response.defer()` inside `RequestCallback` when your NF (e.g., AMF or SMF) must call another NF or N4/PFCP first, then complete the stream from **any worker thread** via `server.submitResponseAsync(req.connectionId, req.streamId, asyncResp)` backed by a pre-allocated Vyukov lock-free MPSC ring buffer (`AsyncResponseQueue`) + `eventfd` wakeup.
+2. **3GPP TS 29.500 / TS 29.571 SBI Semantics:**
+   * Zero-allocation `3gpp-sbi-max-rsp-time`, `3gpp-sbi-message-priority` (`0..31`), `3gpp-sbi-sender-timestamp`, `3gpp-sbi-target-apiroot`, `3gpp-sbi-callback`, and `authorization` accessors on `Http2Request`.
+   * RFC 7807 `SbiProblemDetails` (`application/problem+json`) serializer on `Http2Response`.
+   * Automatic `413 Payload Too Large` (`PAYLOAD_TOO_LARGE`) body guard and `503 Service Unavailable` (`CONGESTION`) overload shedding with high-priority 3GPP message exemption (`priorityBypassThreshold`).
+3. **Graceful `GOAWAY` Drain & Periodic `PING` Dead-Peer Detection:**
+   * Two-stage RFC 9113 `GOAWAY` (`initiateDrain()` / `drainAndStop(timeoutMs)`) lets in-flight SBI streams complete cleanly during NF scale-down/deregistration while advertising `last_proc_stream_id` so peer NFs/SCPs safely retry newer streams elsewhere.
+   * `timerfd`-driven HTTP/2 `PING` keepalives on the `epoll` reactor detect blackholed peer NFs with zero extra threads.
+4. **Multi-Core Scaling & ULL Affinity:**
+   * `SO_REUSEPORT` (`enableReusePort`) + optional `reactorCpuCore` thread pinning via `pthread_setaffinity_np` let you run 1 lock-free `Http2Server` reactor per physical CPU core.
 
 ---
 
@@ -24,109 +28,70 @@ code/
 ├── arch/
 │   └── http2Arch.puml         # PlantUML class/package diagram
 │
-├── tcpConnection/             # Layer 1: Raw epoll TCP Server Layer
-│   ├── UniqueFd.hpp           #   RAII wrapper that auto-closes POSIX file descriptors
-│   ├── TcpServerConfig.hpp    #   Bind address, port, maxConnections, socket buffers, spin-poll flags
-│   └── tcpServer.hpp / .cpp   #   Non-blocking listen + 1 background epoll thread + O(1) connection slots
+├── tcpConnection/             # Layer 1: Raw epoll + timerfd + eventfd TCP Server Layer
+│   ├── UniqueFd.hpp           #   RAII POSIX file descriptor wrapper
+│   ├── TcpServerConfig.hpp    #   Bind address, SO_REUSEPORT, reactorCpuCore, socket tuning
+│   └── tcpServer.hpp / .cpp   #   Non-blocking epoll reactor + O(1) generation-tagged slots
 │
 ├── nghttp2/                   # Layer 2: HTTP/2 Server Framing Engine Layer
-│   ├── IHttp2Engine.hpp       #   Pure C++ server engine & listener interfaces (hides C nghttp2 API)
-│   └── nghttp2Engine.hpp/.cpp #   Talks to C libnghttp2 (nghttp2_session_server_new) to decode/encode frames
+│   ├── IHttp2Engine.hpp       #   Pure C++ server engine & listener interfaces
+│   └── nghttp2Engine.hpp/.cpp #   libnghttp2 server session, PING, GOAWAY, RST_STREAM
 │
-├── Http2ServerConfig.hpp      # Layer 3: High-Level HTTP/2 Server Layer
-├── Http2Request.hpp           #   Pre-reserved decoded request container (pseudo-headers, headers, body)
-├── Http2Response.hpp          #   Pre-reserved outbound response builder (status, headers, body)
-├── StreamManager.hpp / .cpp   #   O(1) per-connection stream demultiplexer & synchronous request dispatcher
-├── IHttp2Server.hpp           #   Abstract HTTP/2 server contract for upper layers (e.g. 5G SBI)
-├── Http2Server.hpp / .cpp     #   Main lock-free server wiring TcpServer + per-client Engine + StreamManager
-└── main.cpp                   #   Runnable CLI HTTP/2 (h2c) server example
+├── SbiProblemDetails.hpp      # Layer 3: 3GPP TS 29.571 ProblemDetails & 3gpp-sbi-* constants
+├── AsyncResponseQueue.hpp     #   Pre-allocated Vyukov lock-free MPSC ring buffer
+├── Http2ServerConfig.hpp      #   HTTP/2 SETTINGS, overload/payload limits, PING intervals
+├── Http2Request.hpp           #   Decoded request arena + connectionId + 3gpp-sbi-* helpers
+├── Http2Response.hpp          #   Outbound response arena + defer() + setProblemDetails()
+├── StreamManager.hpp / .cpp   #   O(1) stream slot table ((streamId >> 1) & 255) + 413 guard
+├── IHttp2Server.hpp           #   Abstract 5G SBI HTTP/2 server contract
+├── Http2Server.hpp / .cpp     #   Orchestrates TcpServer, sessions, async queue, GOAWAY & PING
+└── main.cpp                   #   Runnable 5G SBI HTTP/2 (h2c) server CLI
 ```
 
-### Who Does What?
-| Class | Easy One-Line Job Description |
-| :--- | :--- |
-| **`TcpServer`** | Accepts client sockets and moves raw bytes over a single-thread `epoll` loop. Knows **nothing** about HTTP. |
-| **`NgHttp2Engine`** | Translates between raw HTTP/2 binary frames (`SETTINGS`, HPACK `HEADERS`, `DATA`) and C++ stream events. |
-| **`StreamManager`** | Collects pieces of incoming requests by `streamId` in $O(1)$ and invokes your handler on `END_STREAM`. |
-| **`Http2Server`** | Manages one `(NgHttp2Engine + StreamManager)` session per connected client slot without locks or queues. |
-
 ---
 
-## 3. Internal Buffers & $O(1)$ State Tables
-
-### 1. Generation-Tagged Connection Slot Table (`TcpServer` & `Http2Server`)
-* Each accepted client receives a 32-bit `ConnectionId = (generation << 16) | slotIndex`.
-* Both `TcpServer` and `Http2Server` look up the client's socket and HTTP/2 session in **1 bitwise operation** (`connectionId & 0xFFFF`), avoiding `std::unordered_map` and preventing ABA/stale-handle bugs on reconnects.
-* Outbound bytes take a zero-copy fast path straight to `::send(..., MSG_NOSIGNAL)`. If a slow peer fills its kernel `SO_SNDBUF`, remaining bytes spill into the slot's `EPOLLOUT` buffer so other clients on the `epoll` thread are never stalled.
-
-### 2. `StreamManager` $O(1)$ Direct-Indexed Slot Table (`m_slots[256]`)
-* Client-initiated HTTP/2 stream IDs are strictly odd (`1, 3, 5, ...`), mapped to slots via:
-  ```cpp
-  slotIndex = (streamId >> 1) & 255; // 1->0, 3->1, 5->2, ...
-  ```
-* Every slot pre-reserves contiguous `m_headerArena` and `m_body` buffers, plus a shared pre-reserved `Http2Response` builder. Normal requests and responses incur **zero heap allocations** on the hot path.
-
-### 3. `nghttp2` Outbound Buffer + `StreamBodyBuffer` (`NgHttp2Engine`)
-* When `submitResponse()` includes a payload, `NgHttp2Engine` retains a `StreamBodyBuffer` until `nghttp2` finishes streaming `DATA` frames within the peer's flow-control window, releasing it automatically on `onStreamClose`.
-
----
-
-## 4. How to Use It in Your Code
+## 3. Usage Example (Inline + Deferred Async NF Handler)
 
 ```cpp
 #include "Http2Server.hpp"
-#include <iostream>
+#include <thread>
 
-void onRequest(void* /*userCtx*/,
-               const Http2Request& req,
-               Http2Response& resp) noexcept {
-    resp.statusCode = 200;
-    (void)resp.addHeader("content-type", "application/json");
-    if (req.method() == "POST") {
-        (void)resp.setBody(req.bodyData(), req.bodySize());
-    } else {
-        resp.setBodyStatic(R"({"status":"ok"})");
-    }
-}
+void onSbiRequest(void* userCtx,
+                  const Http2Request& req,
+                  Http2Response& resp) noexcept {
+    auto* server = static_cast<Http2Server*>(userCtx);
 
-int main() {
-    Http2ServerConfig config {};
-    config.tcpConfig.bindAddress = "0.0.0.0";
-    config.tcpConfig.port = 8080;
-
-    Http2Server server(config);
-    if (!server.start(&onRequest, nullptr)) {
-        return 1;
+    // 1. Fast synchronous inline path (zero queues)
+    if (req.path() == "/nnrf-nfm/v1/nf-instances") {
+        resp.statusCode = 200;
+        (void)resp.addHeader("content-type", "application/json");
+        resp.setBodyStatic(R"({"nfInstances":[]})");
+        return;
     }
 
-    std::cin.get();
-    server.stop();
-    return 0;
+    // 2. Chained NF asynchronous path (e.g., AMF calling SMF/AUSF before replying)
+    if (req.method() == "POST" && req.path() == "/nsmf-pdusession/v1/sm-contexts") {
+        resp.defer();
+        const auto connId = req.connectionId;
+        const auto streamId = req.streamId;
+
+        // Dispatch to your NF worker pool / downstream Http2Client callback:
+        std::thread([server, connId, streamId]() {
+            Http2Response asyncResp {};
+            asyncResp.statusCode = 201;
+            (void)asyncResp.addHeader("content-type", "application/json");
+            (void)asyncResp.addHeader("location", "/nsmf-pdusession/v1/sm-contexts/1");
+            asyncResp.setBodyStatic(R"({"pduSessionId":1})");
+            (void)server->submitResponseAsync(connId, streamId, asyncResp);
+        }).detach();
+        return;
+    }
+
+    (void)resp.setProblemDetails(404, "RESOURCE_URI_STRUCTURE_NOT_FOUND", "Not Found");
 }
 ```
 
-### Building & Running
+### Building & Testing
 ```bash
-# Build ./bin/http2_server and ./bin/http2_unit_tests
-./build.sh
-
-# Build and run all unit & end-to-end tests
 ./build.sh test
-
-# Run the server and test with TcpClient's http2_client
-./bin/http2_server 127.0.0.1 8080
-/home/engtab/projects/TcpClient/bin/http2_client 127.0.0.1 8080 /echo '{"hello":"5g-sbi"}'
 ```
-
----
-
-## 5. What the Caller Needs to Take Care Of!
-
-1. **Keep `RequestCallback` Fast and Non-Blocking:**
-   * `RequestCallback` executes directly on `TcpServer`'s single `epoll` reactor thread. Avoid blocking I/O or sleeps inside the callback so all concurrent connections maintain ultra-low latency.
-2. **Copy Any Needed `Http2Request` Fields Before Returning:**
-   * `Http2Request` views point into `StreamManager`'s reusable slot arena and are recycled once the stream closes.
-3. **Response Buffers Are Safe by Default:**
-   * `resp.addHeader()` and `resp.setBody()` copy into `Http2Response`'s pre-reserved arena, so local strings inside `onRequest` are completely safe. Use `resp.setBodyStatic()` only for static/immortal string literals.
-4. **Lowercase Header Names Only:**
-   * HTTP/2 (RFC 9113) requires lowercase header names (`"content-type"`, `"server"`, `"3gpp-sbi-message-priority"`).

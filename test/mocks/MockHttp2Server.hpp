@@ -6,10 +6,11 @@
 #include <gmock/gmock.h>
 
 #include <cstddef>
+#include <cstdint>
 
 /**
  * @file MockHttp2Server.hpp
- * @brief GoogleMock test double for IHttp2Server.
+ * @brief GoogleMock test double for 5G Core IHttp2Server.
  */
 
 class MockHttp2Server : public IHttp2Server {
@@ -20,6 +21,17 @@ public:
                 start,
                 (RequestCallback callback, void* userContext),
                 (noexcept, override));
+
+    MOCK_METHOD(bool,
+                submitResponseAsync,
+                (std::int32_t connectionId,
+                 std::int32_t streamId,
+                 const Http2Response& response),
+                (noexcept, override));
+
+    MOCK_METHOD(void, initiateDrain, (), (noexcept, override));
+
+    MOCK_METHOD(bool, drainAndStop, (std::uint32_t timeoutMs), (noexcept, override));
 
     MOCK_METHOD(bool, isRunning, (), (const, noexcept, override));
 

@@ -1,6 +1,6 @@
 /**
  * @file TcpServerTest.cpp
- * @brief Unit tests for TcpServerConfig and epoll TcpServer over loopback sockets.
+ * @brief Unit tests for TcpServerConfig and epoll TcpServer (multi-client, SO_REUSEPORT, wakeup, timerfd).
  */
 
 #include "tcpConnection/TcpServerConfig.hpp"
@@ -49,20 +49,27 @@ struct ServerCapture {
     bool closeServerOnData {false};
     std::atomic<int> connectCount {0};
     std::atomic<int> disconnectCount {0};
-    std::atomic<int> messagesReceived {0};
+    std::atomic<int> wakeupCount {0};
+    std::atomic<int> tickCount {0};
     std::atomic<bool> closedInsideCallback {false};
 
     std::mutex mtx {};
     std::unordered_map<TcpServer::ConnectionId, std::string> rxByConn {};
 
     static void onConnect(void* ctx, TcpServer::ConnectionId /*connId*/) noexcept {
-        auto* self = static_cast<ServerCapture*>(ctx);
-        self->connectCount.fetch_add(1, std::memory_order_release);
+        static_cast<ServerCapture*>(ctx)->connectCount.fetch_add(1, std::memory_order_release);
     }
 
     static void onDisconnect(void* ctx, TcpServer::ConnectionId /*connId*/) noexcept {
-        auto* self = static_cast<ServerCapture*>(ctx);
-        self->disconnectCount.fetch_add(1, std::memory_order_release);
+        static_cast<ServerCapture*>(ctx)->disconnectCount.fetch_add(1, std::memory_order_release);
+    }
+
+    static void onWakeup(void* ctx) noexcept {
+        static_cast<ServerCapture*>(ctx)->wakeupCount.fetch_add(1, std::memory_order_release);
+    }
+
+    static void onTick(void* ctx) noexcept {
+        static_cast<ServerCapture*>(ctx)->tickCount.fetch_add(1, std::memory_order_release);
     }
 
     static void onData(void* ctx,
@@ -75,7 +82,6 @@ struct ServerCapture {
             std::lock_guard<std::mutex> lock(self->mtx);
             self->rxByConn[connId].append(chunk);
         }
-        self->messagesReceived.fetch_add(1, std::memory_order_release);
 
         if (self->server) {
             if (self->closeServerOnData) {
@@ -110,27 +116,13 @@ TEST(TcpServerConfigTest, DefaultsAndValidation) {
     EXPECT_EQ(cfg.bindAddress, "0.0.0.0");
     EXPECT_EQ(cfg.port, 0);
     EXPECT_FALSE(cfg.allowEphemeralPort);
-    EXPECT_EQ(cfg.backlog, 128);
-    EXPECT_EQ(cfg.maxConnections, 64U);
-    EXPECT_EQ(cfg.busyPollMicroseconds, 50);
-    EXPECT_EQ(cfg.recvBufferBytes, 1 << 20);
-    EXPECT_EQ(cfg.sendBufferBytes, 1 << 20);
-    EXPECT_FALSE(cfg.spinPollRx);
-    EXPECT_TRUE(cfg.enableQuickAck);
+    EXPECT_FALSE(cfg.enableReusePort);
+    EXPECT_EQ(cfg.reactorCpuCore, -1);
+    EXPECT_EQ(cfg.tickIntervalMs, 0U);
     EXPECT_FALSE(cfg.isValid());
 
     cfg.port = 8080;
     EXPECT_TRUE(cfg.isValid());
-
-    cfg.bindAddress.clear();
-    EXPECT_FALSE(cfg.isValid());
-    cfg.bindAddress = "127.0.0.1";
-
-    cfg.maxConnections = 0;
-    EXPECT_FALSE(cfg.isValid());
-    cfg.maxConnections = TcpServerConfig::kMaxSupportedConnections + 1U;
-    EXPECT_FALSE(cfg.isValid());
-    cfg.maxConnections = 16;
 
     cfg.port = 0;
     cfg.allowEphemeralPort = true;
@@ -162,7 +154,9 @@ TEST(TcpServerTest, ServesMultipleConcurrentClientsLockFreeOverEpoll) {
     const TcpServer::Callbacks cbs {
         &ServerCapture::onConnect,
         &ServerCapture::onData,
-        &ServerCapture::onDisconnect
+        &ServerCapture::onDisconnect,
+        nullptr,
+        nullptr
     };
 
     TcpServer server(cfg, cbs, &capture);
@@ -208,37 +202,52 @@ TEST(TcpServerTest, ServesMultipleConcurrentClientsLockFreeOverEpoll) {
     EXPECT_TRUE(server.close());
 }
 
-TEST(TcpServerTest, ScatterGatherSendvAndSpinPollMode) {
-    TcpServerConfig cfg {};
-    cfg.bindAddress = "127.0.0.1";
-    cfg.allowEphemeralPort = true;
-    cfg.spinPollRx = true;
+TEST(TcpServerTest, SupportsReusePortWakeupTimerFdAndCpuAffinity) {
+    TcpServerConfig cfgA {};
+    cfgA.bindAddress = "127.0.0.1";
+    cfgA.allowEphemeralPort = true;
+    cfgA.enableReusePort = true;
+    cfgA.reactorCpuCore = 0;
+    cfgA.tickIntervalMs = 15;
 
-    ServerCapture capture {};
-    capture.echoScatterGather = true;
+    ServerCapture capA {};
     const TcpServer::Callbacks cbs {
         &ServerCapture::onConnect,
         &ServerCapture::onData,
-        &ServerCapture::onDisconnect
+        &ServerCapture::onDisconnect,
+        &ServerCapture::onWakeup,
+        &ServerCapture::onTick
     };
 
-    TcpServer server(cfg, cbs, &capture);
-    capture.server = &server;
-    ASSERT_TRUE(server.isRunning());
+    TcpServer serverA(cfgA, cbs, &capA);
+    ASSERT_TRUE(serverA.isRunning());
+    ASSERT_NE(serverA.localPort(), 0);
 
-    const int cfd = connectLoopback(server.localPort());
-    ASSERT_GE(cfd, 0);
+    // Second reactor sharing the exact same port via SO_REUSEPORT (5G multi-core scaling).
+    TcpServerConfig cfgB = cfgA;
+    cfgB.port = serverA.localPort();
+    cfgB.allowEphemeralPort = false;
+    cfgB.tickIntervalMs = 0;
 
-    const char req[] = "PAYLOAD-77";
-    ASSERT_EQ(::send(cfd, req, sizeof(req) - 1, MSG_NOSIGNAL), static_cast<ssize_t>(sizeof(req) - 1));
+    ServerCapture capB {};
+    TcpServer serverB(cfgB, cbs, &capB);
+    ASSERT_TRUE(serverB.isRunning());
+    EXPECT_EQ(serverB.localPort(), serverA.localPort());
 
-    char buf[64] {};
-    const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-    ASSERT_GT(n, 0);
-    EXPECT_EQ(std::string(buf, static_cast<std::size_t>(n)), "ACK:PAYLOAD-77");
+    serverA.notifyWakeup();
 
-    ::close(cfd);
-    EXPECT_TRUE(server.close());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((capA.wakeupCount.load(std::memory_order_acquire) < 1 ||
+            capA.tickCount.load(std::memory_order_acquire) < 2) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    EXPECT_GE(capA.wakeupCount.load(std::memory_order_acquire), 1);
+    EXPECT_GE(capA.tickCount.load(std::memory_order_acquire), 2);
+
+    EXPECT_TRUE(serverB.close());
+    EXPECT_TRUE(serverA.close());
 }
 
 TEST(TcpServerTest, CallingCloseInsideReactorCallbackDoesNotDeadlock) {

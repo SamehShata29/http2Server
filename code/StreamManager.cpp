@@ -7,9 +7,6 @@
 
 namespace {
 
-/**
- * @brief Computes the direct slot index for an odd client-initiated HTTP/2 stream ID.
- */
 [[nodiscard]] constexpr std::size_t slotIndexFor(std::int32_t streamId) noexcept {
     return static_cast<std::size_t>(streamId >> 1) & (StreamManager::kMaxSlots - 1U);
 }
@@ -30,8 +27,10 @@ bool StreamManager::init(RequestCallback callback,
         for (StreamSlot& slot : m_slots) {
             slot.activeStreamId = -1;
             slot.dispatched = false;
+            slot.payloadTooLarge = false;
+            slot.receivedBodyBytes = 0;
             slot.request.reserve(headerReserveBytes, bodyReserveBytes);
-            slot.request.reset(-1);
+            slot.request.reset(-1, -1);
         }
 
         m_activeCount = 0;
@@ -42,7 +41,6 @@ bool StreamManager::init(RequestCallback callback,
 }
 
 void StreamManager::onStreamBegin(std::int32_t streamId) noexcept {
-    // Client-initiated HTTP/2 stream IDs must be strictly positive odd integers (RFC 9113).
     if (streamId <= 0 || (streamId & 1) == 0) [[unlikely]] {
         return;
     }
@@ -54,7 +52,9 @@ void StreamManager::onStreamBegin(std::int32_t streamId) noexcept {
 
     slot.activeStreamId = streamId;
     slot.dispatched = false;
-    slot.request.reset(streamId);
+    slot.payloadTooLarge = false;
+    slot.receivedBodyBytes = 0;
+    slot.request.reset(streamId, m_connectionId);
     ++m_activeCount;
 }
 
@@ -90,7 +90,15 @@ void StreamManager::onDataChunk(std::int32_t streamId,
         return;
     }
 
-    (void)slot->request.appendBody(data, size);
+    slot->receivedBodyBytes += size;
+    if (m_maxBodyBytes > 0 && slot->receivedBodyBytes > m_maxBodyBytes) [[unlikely]] {
+        slot->payloadTooLarge = true;
+        return;
+    }
+
+    if (!slot->request.appendBody(data, size)) [[unlikely]] {
+        slot->payloadTooLarge = true;
+    }
 }
 
 void StreamManager::onRequestComplete(std::int32_t streamId) noexcept {
@@ -100,6 +108,18 @@ void StreamManager::onRequestComplete(std::int32_t streamId) noexcept {
     }
 
     slot->dispatched = true;
+
+    if (slot->payloadTooLarge) [[unlikely]] {
+        if (m_rejectCallback) {
+            (void)m_scratchResponse.setProblemDetails(
+                413,
+                "PAYLOAD_TOO_LARGE",
+                "Payload Too Large",
+                "Request payload exceeds maximum configured SBI body size");
+            m_rejectCallback(m_userContext, streamId, m_scratchResponse);
+        }
+        return;
+    }
 
     if (m_callback) [[likely]] {
         m_scratchResponse.reset();
@@ -116,16 +136,38 @@ void StreamManager::onStreamClose(std::int32_t streamId,
 
     slot->activeStreamId = -1;
     slot->dispatched = false;
+    slot->payloadTooLarge = false;
+    slot->receivedBodyBytes = 0;
     if (m_activeCount > 0) [[likely]] {
         --m_activeCount;
     }
+}
+
+void StreamManager::onPingAck(std::uint64_t opaquePayload) noexcept {
+    if (m_pingAckCallback) {
+        m_pingAckCallback(m_userContext, opaquePayload);
+    }
+}
+
+bool StreamManager::isStreamOpen(std::int32_t streamId) const noexcept {
+    return findActiveSlot(streamId) != nullptr;
+}
+
+bool StreamManager::shouldAbortOversizedStream(std::int32_t streamId) const noexcept {
+    if (m_maxBodyBytes == 0) {
+        return false;
+    }
+    const StreamSlot* slot = findActiveSlot(streamId);
+    return slot && slot->payloadTooLarge && (slot->receivedBodyBytes > (m_maxBodyBytes * 2U));
 }
 
 void StreamManager::clear() noexcept {
     for (StreamSlot& slot : m_slots) {
         slot.activeStreamId = -1;
         slot.dispatched = false;
-        slot.request.reset(-1);
+        slot.payloadTooLarge = false;
+        slot.receivedBodyBytes = 0;
+        slot.request.reset(-1, -1);
     }
     m_scratchResponse.reset();
     m_activeCount = 0;
@@ -137,5 +179,14 @@ StreamManager::StreamSlot* StreamManager::findActiveSlot(std::int32_t streamId) 
     }
 
     StreamSlot& slot = m_slots[slotIndexFor(streamId)];
+    return (slot.activeStreamId == streamId) ? &slot : nullptr;
+}
+
+const StreamManager::StreamSlot* StreamManager::findActiveSlot(std::int32_t streamId) const noexcept {
+    if (streamId <= 0 || (streamId & 1) == 0) [[unlikely]] {
+        return nullptr;
+    }
+
+    const StreamSlot& slot = m_slots[slotIndexFor(streamId)];
     return (slot.activeStreamId == streamId) ? &slot : nullptr;
 }

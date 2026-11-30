@@ -42,6 +42,11 @@ public:
                 onStreamClose,
                 (std::int32_t streamId, std::uint32_t errorCode),
                 (noexcept, override));
+
+    MOCK_METHOD(void,
+                onPingAck,
+                (std::uint64_t opaquePayload),
+                (noexcept, override));
 };
 
 class MockHttp2Engine : public IHttp2Engine {
@@ -60,6 +65,26 @@ public:
                  std::size_t headerCount,
                  const std::byte* body,
                  std::size_t bodySize),
+                (noexcept, override));
+
+    MOCK_METHOD(bool,
+                submitPing,
+                (std::uint64_t opaquePayload),
+                (noexcept, override));
+
+    MOCK_METHOD(bool,
+                submitShutdownNotice,
+                (),
+                (noexcept, override));
+
+    MOCK_METHOD(bool,
+                submitGoaway,
+                (std::uint32_t errorCode),
+                (noexcept, override));
+
+    MOCK_METHOD(bool,
+                submitRstStream,
+                (std::int32_t streamId, std::uint32_t errorCode),
                 (noexcept, override));
 
     MOCK_METHOD(bool,

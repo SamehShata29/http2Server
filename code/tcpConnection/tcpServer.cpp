@@ -13,9 +13,11 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 
 /**
  * @def CPU_PAUSE()
@@ -43,7 +45,7 @@ TcpServer::TcpServer(const TcpServerConfig& config,
                      ReceiveCallback onData,
                      void* userContext) noexcept
     : m_config(config)
-    , m_callbacks(Callbacks {nullptr, onData, nullptr})
+    , m_callbacks(Callbacks {nullptr, onData, nullptr, nullptr, nullptr})
     , m_userContext(userContext) {
     initServer(m_config);
 }
@@ -104,6 +106,13 @@ void TcpServer::initServer(const TcpServerConfig& config) noexcept {
         return;
     }
 
+    if (config.tickIntervalMs > 0 && !setupTimerFd(config.tickIntervalMs)) {
+        (void)m_wakeupFd.close();
+        (void)m_epollFd.close();
+        (void)m_listenSocket.close();
+        return;
+    }
+
     m_running.store(true, std::memory_order_release);
     m_ready.store(false, std::memory_order_relaxed);
 
@@ -150,6 +159,15 @@ bool TcpServer::bindAndListen(const TcpServerConfig& config) noexcept {
 
         (void)::setsockopt(m_listenSocket.get(), SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
 
+        #ifdef SO_REUSEPORT
+        if (config.enableReusePort) {
+            if (::setsockopt(m_listenSocket.get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) != 0) {
+                (void)m_listenSocket.close();
+                continue;
+            }
+        }
+        #endif
+
         if (addr->ai_family == AF_INET6) {
             const int v6Only = 0;
             (void)::setsockopt(m_listenSocket.get(), IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, sizeof(v6Only));
@@ -176,6 +194,48 @@ bool TcpServer::bindAndListen(const TcpServerConfig& config) noexcept {
 
     ::freeaddrinfo(addresses);
     return static_cast<bool>(m_listenSocket);
+}
+
+bool TcpServer::setupTimerFd(std::uint32_t intervalMs) noexcept {
+    m_timerFd.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+    if (!m_timerFd) {
+        return false;
+    }
+
+    const auto sec = static_cast<time_t>(intervalMs / 1000U);
+    const auto nsec = static_cast<long>((intervalMs % 1000U) * 1000000L);
+
+    itimerspec spec {};
+    spec.it_interval.tv_sec = sec;
+    spec.it_interval.tv_nsec = nsec;
+    spec.it_value.tv_sec = sec;
+    spec.it_value.tv_nsec = nsec;
+
+    if (::timerfd_settime(m_timerFd.get(), 0, &spec, nullptr) != 0) {
+        (void)m_timerFd.close();
+        return false;
+    }
+
+    epoll_event timerEv {};
+    timerEv.events = EPOLLIN;
+    timerEv.data.u32 = kTimerToken;
+    if (::epoll_ctl(m_epollFd.get(), EPOLL_CTL_ADD, m_timerFd.get(), &timerEv) != 0) {
+        (void)m_timerFd.close();
+        return false;
+    }
+
+    return true;
+}
+
+void TcpServer::applyThreadAffinity() const noexcept {
+    if (m_config.reactorCpuCore < 0 || m_config.reactorCpuCore >= CPU_SETSIZE) {
+        return;
+    }
+
+    cpu_set_t cpuset {};
+    CPU_ZERO(&cpuset);
+    CPU_SET(static_cast<std::size_t>(m_config.reactorCpuCore), &cpuset);
+    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
 }
 
 bool TcpServer::configureClientSocket(int clientFd) const noexcept {
@@ -305,7 +365,6 @@ bool TcpServer::send(ConnectionId connectionId,
         return true;
     }
 
-    // Preserve strict TCP byte order if earlier bytes are already waiting for EPOLLOUT.
     if (slot->txOffset < slot->txPending.size()) [[unlikely]] {
         return queuePendingTx(*slot, data, size);
     }
@@ -379,7 +438,6 @@ bool TcpServer::sendv(ConnectionId connectionId,
         }
     }
 
-    // Fallback for partial scatter-gather write or pending EPOLLOUT queue.
     for (int i = 0; i < iovcnt; ++i) {
         if (sent >= iov[i].iov_len) {
             sent -= iov[i].iov_len;
@@ -394,6 +452,14 @@ bool TcpServer::sendv(ConnectionId connectionId,
     }
 
     return true;
+}
+
+void TcpServer::notifyWakeup() noexcept {
+    if (m_wakeupFd && m_running.load(std::memory_order_acquire)) {
+        const std::uint64_t signalValue = 1;
+        const ssize_t written = ::write(m_wakeupFd.get(), &signalValue, sizeof(signalValue));
+        (void)written;
+    }
 }
 
 bool TcpServer::closeConnection(ConnectionId connectionId) noexcept {
@@ -473,7 +539,6 @@ void TcpServer::handleClientReadable(ConnectionSlot& slot,
             if (m_callbacks.onData) [[likely]] {
                 m_callbacks.onData(m_userContext, connId, buffer, static_cast<std::size_t>(count));
             }
-            // Callback may have closed this connection or stopped the server.
             if (!slot.active || slot.connId != connId || !m_running.load(std::memory_order_relaxed)) {
                 return;
             }
@@ -481,7 +546,6 @@ void TcpServer::handleClientReadable(ConnectionSlot& slot,
         }
 
         if (count == 0) {
-            // Peer performed clean half/full close (FIN).
             closeSlot(slot, true);
             return;
         }
@@ -554,8 +618,6 @@ bool TcpServer::close() noexcept {
 
     if (m_threadStarted) {
         if (::pthread_equal(::pthread_self(), m_ioThread)) {
-            // Called from inside a reactor callback: avoid self-join deadlock and keep
-            // m_ioThread joinable so the owner thread can join cleanly upon close()/destruction.
             return true;
         }
 
@@ -566,6 +628,7 @@ bool TcpServer::close() noexcept {
     }
 
     closeAllSlots(false);
+    (void)m_timerFd.close();
     (void)m_wakeupFd.close();
     (void)m_epollFd.close();
     m_boundPort = 0;
@@ -579,6 +642,8 @@ void TcpServer::run() noexcept {
         }
         CPU_PAUSE();
     }
+
+    applyThreadAffinity();
 
     alignas(64) std::array<std::byte, kRxBufferSize> rxBuffer {};
     std::array<epoll_event, kMaxEpollEvents> events {};
@@ -611,6 +676,19 @@ void TcpServer::run() noexcept {
             if (token == kWakeupToken) {
                 std::uint64_t val = 0;
                 while (::read(m_wakeupFd.get(), &val, sizeof(val)) > 0) {
+                }
+                if (m_running.load(std::memory_order_relaxed) && m_callbacks.onWakeup) {
+                    m_callbacks.onWakeup(m_userContext);
+                }
+                continue;
+            }
+
+            if (token == kTimerToken) {
+                std::uint64_t expirations = 0;
+                while (::read(m_timerFd.get(), &expirations, sizeof(expirations)) > 0) {
+                }
+                if (m_running.load(std::memory_order_relaxed) && m_callbacks.onTick) {
+                    m_callbacks.onTick(m_userContext);
                 }
                 continue;
             }

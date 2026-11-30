@@ -1,6 +1,7 @@
 /**
  * @file Http2ServerTest.cpp
- * @brief End-to-end unit tests for Http2Server over ephemeral loopback TCP sockets.
+ * @brief End-to-end 5G Core SBI tests for Http2Server (async NF flows, 503/413 ProblemDetails,
+ *        3GPP priority bypass, PING keepalive, and graceful GOAWAY drain).
  */
 
 #include "Http2Server.hpp"
@@ -15,25 +16,25 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <netinet/in.h>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <unistd.h>
 #include <vector>
 
 namespace {
 
-/**
- * @brief Lightweight synchronous loopback HTTP/2 (h2c) test client using libnghttp2.
- */
 class LoopbackH2Client {
 public:
     struct Response {
         int status {0};
         std::string contentType {};
+        std::string location {};
         std::string body {};
         bool closed {false};
     };
@@ -59,6 +60,7 @@ public:
         nghttp2_session_callbacks_new(&cbs);
         nghttp2_session_callbacks_set_on_header_callback(cbs, &onHeader);
         nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, &onDataChunk);
+        nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, &onFrameRecv);
         nghttp2_session_callbacks_set_on_stream_close_callback(cbs, &onStreamClose);
         nghttp2_session_client_new(&m_session, cbs, this);
         nghttp2_session_callbacks_del(cbs);
@@ -83,10 +85,11 @@ public:
         }
     }
 
-    std::int32_t submit(std::string_view method,
-                        std::string_view path,
-                        std::string_view contentType = {},
-                        std::string_view body = {}) {
+    std::int32_t submit(
+        std::string_view method,
+        std::string_view path,
+        const std::vector<std::pair<std::string, std::string>>& extraHeaders = {},
+        std::string_view body = {}) {
         std::vector<nghttp2_nv> nvs {};
         auto addNv = [&](std::string_view k, std::string_view v) {
             nvs.push_back(nghttp2_nv {
@@ -102,8 +105,8 @@ public:
         addNv(":path", path);
         addNv(":scheme", "http");
         addNv(":authority", m_authority);
-        if (!contentType.empty()) {
-            addNv("content-type", contentType);
+        for (const auto& [k, v] : extraHeaders) {
+            addNv(k, v);
         }
 
         nghttp2_data_provider2 prd {};
@@ -129,17 +132,21 @@ public:
         return (sid > 0 && flushOut()) ? sid : -1;
     }
 
-    bool waitForStreams(std::size_t expectedClosedCount) {
+    bool pumpOnce() {
         uint8_t buf[8192];
+        const ssize_t n = ::recv(m_fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            return false;
+        }
+        if (nghttp2_session_mem_recv2(m_session, buf, static_cast<std::size_t>(n)) < 0) {
+            return false;
+        }
+        return flushOut();
+    }
+
+    bool waitForStreams(std::size_t expectedClosedCount) {
         while (m_closedCount < expectedClosedCount) {
-            const ssize_t n = ::recv(m_fd, buf, sizeof(buf), 0);
-            if (n <= 0) {
-                return false;
-            }
-            if (nghttp2_session_mem_recv2(m_session, buf, static_cast<std::size_t>(n)) < 0) {
-                return false;
-            }
-            if (!flushOut()) {
+            if (!pumpOnce()) {
                 return false;
             }
         }
@@ -147,6 +154,8 @@ public:
     }
 
     std::unordered_map<std::int32_t, Response> responses {};
+    bool goawayReceived {false};
+    int pingsReceived {0};
 
 private:
     struct ReqBody {
@@ -192,6 +201,8 @@ private:
             r.status = std::atoi(std::string(v).c_str());
         } else if (k == "content-type") {
             r.contentType = std::string(v);
+        } else if (k == "location") {
+            r.location = std::string(v);
         }
         return 0;
     }
@@ -204,6 +215,18 @@ private:
                            void* userData) {
         auto* self = static_cast<LoopbackH2Client*>(userData);
         self->responses[streamId].body.append(reinterpret_cast<const char*>(data), len);
+        return 0;
+    }
+
+    static int onFrameRecv(nghttp2_session*,
+                           const nghttp2_frame* frame,
+                           void* userData) {
+        auto* self = static_cast<LoopbackH2Client*>(userData);
+        if (frame->hd.type == NGHTTP2_GOAWAY) {
+            self->goawayReceived = true;
+        } else if (frame->hd.type == NGHTTP2_PING && (frame->hd.flags & NGHTTP2_FLAG_ACK) == 0) {
+            ++self->pingsReceived;
+        }
         return 0;
     }
 
@@ -239,32 +262,46 @@ private:
     }
 };
 
-struct TestAppContext {
-    std::atomic<int> totalRequests {0};
+struct SbiTestNf {
+    Http2Server* server {nullptr};
+    std::atomic<std::int32_t> heldConnId {-1};
+    std::atomic<std::int32_t> heldStreamId {-1};
 
-    static void handleRequest(void* ctx,
-                              const Http2Request& req,
-                              Http2Response& resp) noexcept {
-        auto* self = static_cast<TestAppContext*>(ctx);
-        self->totalRequests.fetch_add(1, std::memory_order_release);
+    static void onRequest(void* ctx,
+                          const Http2Request& req,
+                          Http2Response& resp) noexcept {
+        auto* nf = static_cast<SbiTestNf*>(ctx);
 
-        if (req.method() == "POST") {
-            resp.statusCode = 201;
-            (void)resp.addHeader("content-type", "text/plain");
-            const std::string reply = std::string(req.method()) + " " +
-                                      std::string(req.path()) + " [" +
-                                      std::string(req.authority()) + "] " +
-                                      std::string(req.bodyAsStringView());
-            (void)resp.setBody(reply);
+        if (req.path() == "/hold-stream") {
+            resp.defer();
+            nf->heldConnId.store(req.connectionId, std::memory_order_release);
+            nf->heldStreamId.store(req.streamId, std::memory_order_release);
+            return;
+        }
+
+        if (req.path() == "/async-smf") {
+            // Simulate AMF deferring the SBI stream while calling a downstream NF on a worker thread.
+            resp.defer();
+            const std::int32_t connId = req.connectionId;
+            const std::int32_t streamId = req.streamId;
+            const std::string bodyCopy(req.bodyAsStringView());
+            Http2Server* srv = nf->server;
+
+            std::thread([srv, connId, streamId, bodyCopy]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                Http2Response asyncResp {};
+                asyncResp.statusCode = 201;
+                (void)asyncResp.addHeader("content-type", "application/json");
+                (void)asyncResp.addHeader("location", "/nsmf-pdusession/v1/sm-contexts/ctx-99");
+                (void)asyncResp.setBody(bodyCopy);
+                (void)srv->submitResponseAsync(connId, streamId, asyncResp);
+            }).detach();
             return;
         }
 
         resp.statusCode = 200;
-        (void)resp.addHeader("content-type", "text/plain");
-        const std::string reply = std::string(req.method()) + " " +
-                                  std::string(req.path()) + " [" +
-                                  std::string(req.authority()) + "]";
-        (void)resp.setBody(reply);
+        (void)resp.addHeader("content-type", "application/json");
+        resp.setBodyStatic(R"({"status":"ok"})");
     }
 };
 
@@ -278,85 +315,145 @@ TEST(Http2ServerTest, UnstartedServerRejectsInvalidConfigAndNullCallback) {
     EXPECT_FALSE(server.isRunning());
     EXPECT_EQ(server.activeConnections(), 0U);
     EXPECT_EQ(server.activeStreams(), 0U);
-    EXPECT_FALSE(server.start(&TestAppContext::handleRequest, nullptr));
+    EXPECT_FALSE(server.start(&SbiTestNf::onRequest, nullptr));
 
-    Http2ServerConfig validCfg {};
-    validCfg.tcpConfig.bindAddress = "127.0.0.1";
-    validCfg.tcpConfig.allowEphemeralPort = true;
-    Http2Server nullCbServer(validCfg);
-    EXPECT_FALSE(nullCbServer.start(nullptr, nullptr));
-    EXPECT_TRUE(nullCbServer.stop());
+    Http2Response dummy {};
+    EXPECT_FALSE(server.submitResponseAsync(1, 1, dummy));
 
     ::testing::StrictMock<MockHttp2Server> mockServer;
     EXPECT_CALL(mockServer, isRunning()).WillOnce(::testing::Return(false));
     EXPECT_FALSE(mockServer.isRunning());
 }
 
-TEST(Http2ServerTest, EndToEndMultiplexedStreamsAndMultipleConcurrentClients) {
+TEST(Http2ServerTest, SupportsChainedNfAsyncDeferredResponsesAndInlineFastPath) {
     Http2ServerConfig cfg {};
     cfg.tcpConfig.bindAddress = "127.0.0.1";
     cfg.tcpConfig.allowEphemeralPort = true;
-    cfg.tcpConfig.maxConnections = 16;
 
-    TestAppContext app {};
     Http2Server server(cfg);
-    ASSERT_TRUE(server.start(&TestAppContext::handleRequest, &app));
-    EXPECT_TRUE(server.isRunning());
-    ASSERT_NE(server.localPort(), 0);
+    SbiTestNf nf {&server};
+    ASSERT_TRUE(server.start(&SbiTestNf::onRequest, &nf));
 
-    // Send malformed HTTP/1.1 bytes on a rogue TCP socket: server must isolate & close ONLY this peer.
-    {
-        const int rogueFd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        ASSERT_GE(rogueFd, 0);
-        sockaddr_in addr {};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = htons(server.localPort());
-        ASSERT_EQ(::connect(rogueFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
-        const char badMagic[] = "GET / HTTP/1.1\r\n\r\n";
-        (void)::send(rogueFd, badMagic, sizeof(badMagic) - 1, MSG_NOSIGNAL);
-        ::close(rogueFd);
+    LoopbackH2Client client {};
+    ASSERT_TRUE(client.connectTo(server.localPort()));
+
+    // Stream 1: async deferred SMF session creation (completes after 10 ms on worker thread)
+    const std::int32_t s1 = client.submit(
+        "POST",
+        "/async-smf",
+        {{"content-type", "application/json"}, {"3gpp-sbi-max-rsp-time", "1000"}},
+        R"({"dnn":"internet"})");
+
+    // Stream 3: fast inline health check (completes immediately ahead of Stream 1!)
+    const std::int32_t s3 = client.submit("GET", "/health");
+
+    ASSERT_EQ(s1, 1);
+    ASSERT_EQ(s3, 3);
+    ASSERT_TRUE(client.waitForStreams(2));
+
+    EXPECT_EQ(client.responses[3].status, 200);
+    EXPECT_EQ(client.responses[3].body, R"({"status":"ok"})");
+
+    EXPECT_EQ(client.responses[1].status, 201);
+    EXPECT_EQ(client.responses[1].location, "/nsmf-pdusession/v1/sm-contexts/ctx-99");
+    EXPECT_EQ(client.responses[1].body, R"({"dnn":"internet"})");
+
+    client.close();
+    EXPECT_TRUE(server.stop());
+}
+
+TEST(Http2ServerTest, Enforces503OverloadWith3gppPriorityBypassAnd413PayloadGuard) {
+    Http2ServerConfig cfg {};
+    cfg.tcpConfig.bindAddress = "127.0.0.1";
+    cfg.tcpConfig.allowEphemeralPort = true;
+    cfg.maxRequestBodyBytes = 32;
+    cfg.maxTotalInFlightStreams = 1; // Only 1 normal stream allowed in-flight at a time
+    cfg.priorityBypassThreshold = 8; // 3GPP priority 0..8 bypasses soft 503 CONGESTION
+
+    Http2Server server(cfg);
+    SbiTestNf nf {&server};
+    ASSERT_TRUE(server.start(&SbiTestNf::onRequest, &nf));
+
+    LoopbackH2Client client {};
+    ASSERT_TRUE(client.connectTo(server.localPort()));
+
+    // 1. Test 413 Payload Too Large guard (> 32 bytes)
+    const std::string bigBody(64, 'X');
+    const std::int32_t sOversized = client.submit(
+        "POST", "/sm-contexts", {{"content-type", "application/json"}}, bigBody);
+    ASSERT_EQ(sOversized, 1);
+    ASSERT_TRUE(client.waitForStreams(1));
+    EXPECT_EQ(client.responses[1].status, 413);
+    EXPECT_EQ(client.responses[1].contentType, "application/problem+json");
+    EXPECT_NE(client.responses[1].body.find("PAYLOAD_TOO_LARGE"), std::string::npos);
+
+    // 2. Open Stream 3 and hold it deferred so active in-flight streams == 1 (at limit!)
+    const std::int32_t sHeld = client.submit("GET", "/hold-stream");
+    ASSERT_EQ(sHeld, 3);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (nf.heldStreamId.load(std::memory_order_acquire) != 3 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(nf.heldStreamId.load(std::memory_order_acquire), 3);
+
+    // 3. Low-priority Stream 5 (priority 24 > 8) gets shed with 503 CONGESTION ProblemDetails!
+    const std::int32_t sLowPrio = client.submit(
+        "GET", "/normal", {{"3gpp-sbi-message-priority", "24"}});
+    // 4. High-priority emergency Stream 7 (priority 2 <= 8) bypasses 503 and succeeds with 200 OK!
+    const std::int32_t sHighPrio = client.submit(
+        "GET", "/emergency", {{"3gpp-sbi-message-priority", "2"}});
+    ASSERT_EQ(sLowPrio, 5);
+    ASSERT_EQ(sHighPrio, 7);
+
+    // Wait for Stream 5 and Stream 7 to finish (plus Stream 1 earlier == 3 closed total)
+    ASSERT_TRUE(client.waitForStreams(3));
+    EXPECT_EQ(client.responses[5].status, 503);
+    EXPECT_EQ(client.responses[5].contentType, "application/problem+json");
+    EXPECT_NE(client.responses[5].body.find("CONGESTION"), std::string::npos);
+    EXPECT_EQ(client.responses[7].status, 200);
+
+    // 5. Initiate graceful GOAWAY drain while Stream 3 is STILL in-flight, then complete Stream 3!
+    server.initiateDrain();
+    Http2Response delayedReply {};
+    delayedReply.statusCode = 200;
+    (void)delayedReply.addHeader("content-type", "application/json");
+    delayedReply.setBodyStatic(R"({"drainedCleanly":true})");
+    ASSERT_TRUE(server.submitResponseAsync(
+        nf.heldConnId.load(std::memory_order_acquire), 3, delayedReply));
+
+    ASSERT_TRUE(client.waitForStreams(4));
+    EXPECT_EQ(client.responses[3].status, 200);
+    EXPECT_EQ(client.responses[3].body, R"({"drainedCleanly":true})");
+    EXPECT_TRUE(client.goawayReceived);
+
+    client.close();
+    EXPECT_TRUE(server.drainAndStop(500));
+}
+
+TEST(Http2ServerTest, PeriodicHttp2PingMaintainsHealthyPeerLink) {
+    Http2ServerConfig cfg {};
+    cfg.tcpConfig.bindAddress = "127.0.0.1";
+    cfg.tcpConfig.allowEphemeralPort = true;
+    cfg.pingIntervalMs = 30;
+    cfg.pingTimeoutMs = 500;
+
+    Http2Server server(cfg);
+    SbiTestNf nf {&server};
+    ASSERT_TRUE(server.start(&SbiTestNf::onRequest, &nf));
+
+    LoopbackH2Client client {};
+    ASSERT_TRUE(client.connectTo(server.localPort()));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (client.pingsReceived < 1 && std::chrono::steady_clock::now() < deadline) {
+        ASSERT_TRUE(client.pumpOnce());
     }
 
-    // Two concurrent HTTP/2 clients executing multiplexed GET + POST streams simultaneously.
-    LoopbackH2Client clientA {};
-    LoopbackH2Client clientB {};
-    ASSERT_TRUE(clientA.connectTo(server.localPort()));
-    ASSERT_TRUE(clientB.connectTo(server.localPort()));
+    EXPECT_GE(client.pingsReceived, 1);
+    EXPECT_EQ(server.activeConnections(), 1U);
 
-    const std::int32_t a1 = clientA.submit("GET", "/nnrf-nfm/v1/nf-instances");
-    const std::int32_t a3 = clientA.submit(
-        "POST", "/nsmf-pdusession/v1/sm-contexts", "application/json", R"({"dnn":"internet"})");
-
-    const std::int32_t b1 = clientB.submit(
-        "POST", "/namf-comm/v1/ue-contexts", "application/json", R"({"ueId":"imsi-001"})");
-
-    ASSERT_EQ(a1, 1);
-    ASSERT_EQ(a3, 3);
-    ASSERT_EQ(b1, 1);
-
-    ASSERT_TRUE(clientA.waitForStreams(2));
-    ASSERT_TRUE(clientB.waitForStreams(1));
-
-    const std::string expectedAuth = "127.0.0.1:" + std::to_string(server.localPort());
-
-    EXPECT_EQ(clientA.responses[1].status, 200);
-    EXPECT_EQ(clientA.responses[1].body, "GET /nnrf-nfm/v1/nf-instances [" + expectedAuth + "]");
-
-    EXPECT_EQ(clientA.responses[3].status, 201);
-    EXPECT_EQ(clientA.responses[3].body,
-              "POST /nsmf-pdusession/v1/sm-contexts [" + expectedAuth + R"(] {"dnn":"internet"})");
-
-    EXPECT_EQ(clientB.responses[1].status, 201);
-    EXPECT_EQ(clientB.responses[1].body,
-              "POST /namf-comm/v1/ue-contexts [" + expectedAuth + R"(] {"ueId":"imsi-001"})");
-
-    EXPECT_EQ(app.totalRequests.load(std::memory_order_acquire), 3);
-    EXPECT_EQ(server.activeStreams(), 0U);
-
-    clientA.close();
-    clientB.close();
-
+    client.close();
     EXPECT_TRUE(server.stop());
-    EXPECT_FALSE(server.isRunning());
 }

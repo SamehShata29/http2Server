@@ -1,6 +1,7 @@
 #ifndef HTTP2_REQUEST_HPP_
 #define HTTP2_REQUEST_HPP_
 
+#include "SbiProblemDetails.hpp"
 #include "nghttp2/IHttp2Engine.hpp"
 
 #include <array>
@@ -12,20 +13,15 @@
 
 /**
  * @file Http2Request.hpp
- * @brief Pre-reservable decoded HTTP/2 request container populated by StreamManager.
+ * @brief Pre-reservable decoded HTTP/2 & 5G SBI request container populated by StreamManager.
  */
 
 /**
  * @class Http2Request
  * @brief Represents a decoded client-initiated HTTP/2 request for a completed stream.
  *
- * @par ULL Memory Design:
- * Pseudo-headers (@c :method, @c :path, @c :scheme, @c :authority), custom header strings,
- * and request body payload bytes are stored in flat contiguous buffers (@c m_headerArena and
- * @c m_body) pre-reserved once by @c StreamManager::init() and reused across streams via
- * @ref reset() without releasing capacity—avoiding heap allocations on the RX hot path.
- * Slices are tracked by integer offsets so @c std::string_view accessors never dangle even if
- * an oversized header block grows @c m_headerArena.
+ * Carries both `(connectionId, streamId)` for lock-free deferred async responses and zero-allocation
+ * accessors for 3GPP TS 29.500 Service-Based Interface (`3gpp-sbi-*`) headers.
  */
 class Http2Request {
 public:
@@ -34,13 +30,11 @@ public:
      */
     static constexpr std::size_t kMaxHeaders = 64;
 
-    std::int32_t streamId {-1}; ///< Client-initiated odd HTTP/2 stream identifier.
+    std::int32_t connectionId {-1}; ///< Generation-tagged client connection ID (for async responses).
+    std::int32_t streamId {-1};     ///< Client-initiated odd HTTP/2 stream identifier.
 
     /**
      * @brief Pre-allocates backing storage for headers and body on the cold initialization path.
-     *
-     * @param[in] headerArenaBytes Initial byte capacity for pseudo-headers and header names/values.
-     * @param[in] bodyBytes        Initial byte capacity for request payload bytes.
      */
     void reserve(std::size_t headerArenaBytes, std::size_t bodyBytes) {
         m_headerArena.reserve(headerArenaBytes);
@@ -49,9 +43,9 @@ public:
 
     /**
      * @brief Resets all request fields for stream slot reuse while preserving allocated capacities.
-     * @param[in] newStreamId Assigned stream ID for the newly opened request stream.
      */
-    void reset(std::int32_t newStreamId = -1) noexcept {
+    void reset(std::int32_t newStreamId = -1, std::int32_t newConnectionId = -1) noexcept {
+        connectionId = newConnectionId;
         streamId = newStreamId;
         m_method = {};
         m_path = {};
@@ -62,69 +56,38 @@ public:
         m_body.clear();
     }
 
-    /**
-     * @brief Stores the @c :method pseudo-header in the contiguous header arena.
-     */
     bool setMethod(std::string_view value) noexcept {
         return storeArenaSlice(value, m_method);
     }
 
-    /**
-     * @brief Stores the @c :path pseudo-header in the contiguous header arena.
-     */
     bool setPath(std::string_view value) noexcept {
         return storeArenaSlice(value, m_path);
     }
 
-    /**
-     * @brief Stores the @c :scheme pseudo-header in the contiguous header arena.
-     */
     bool setScheme(std::string_view value) noexcept {
         return storeArenaSlice(value, m_scheme);
     }
 
-    /**
-     * @brief Stores the @c :authority pseudo-header in the contiguous header arena.
-     */
     bool setAuthority(std::string_view value) noexcept {
         return storeArenaSlice(value, m_authority);
     }
 
-    /**
-     * @brief Returns the decoded @c :method pseudo-header (e.g. "GET", "POST").
-     */
     [[nodiscard]] std::string_view method() const noexcept {
         return viewSlice(m_method);
     }
 
-    /**
-     * @brief Returns the decoded @c :path pseudo-header (e.g. "/api/v1/health").
-     */
     [[nodiscard]] std::string_view path() const noexcept {
         return viewSlice(m_path);
     }
 
-    /**
-     * @brief Returns the decoded @c :scheme pseudo-header (e.g. "http").
-     */
     [[nodiscard]] std::string_view scheme() const noexcept {
         return viewSlice(m_scheme);
     }
 
-    /**
-     * @brief Returns the decoded @c :authority pseudo-header (e.g. "127.0.0.1:8080").
-     */
     [[nodiscard]] std::string_view authority() const noexcept {
         return viewSlice(m_authority);
     }
 
-    /**
-     * @brief Appends a decoded non-pseudo request header into the contiguous header arena.
-     *
-     * @param[in] name  Lowercase header field name.
-     * @param[in] value Header field value.
-     * @return @c true if stored; @c false if @ref kMaxHeaders was exceeded or allocation failed.
-     */
     bool appendHeader(std::string_view name, std::string_view value) noexcept {
         if (m_headerCount >= kMaxHeaders) [[unlikely]] {
             return false;
@@ -132,10 +95,16 @@ public:
 
         try {
             const auto nameOffset = static_cast<std::uint32_t>(m_headerArena.size());
-            m_headerArena.insert(m_headerArena.end(), name.begin(), name.end());
+            if (!name.empty()) {
+                m_headerArena.resize(nameOffset + name.size());
+                std::memcpy(m_headerArena.data() + nameOffset, name.data(), name.size());
+            }
 
             const auto valueOffset = static_cast<std::uint32_t>(m_headerArena.size());
-            m_headerArena.insert(m_headerArena.end(), value.begin(), value.end());
+            if (!value.empty()) {
+                m_headerArena.resize(valueOffset + value.size());
+                std::memcpy(m_headerArena.data() + valueOffset, value.data(), value.size());
+            }
 
             m_headers[m_headerCount++] = HeaderPairSlice {
                 nameOffset,
@@ -149,13 +118,6 @@ public:
         }
     }
 
-    /**
-     * @brief Appends a decoded @c DATA chunk into the contiguous request body buffer.
-     *
-     * @param[in] data Pointer to payload chunk bytes.
-     * @param[in] size Number of bytes in @p data.
-     * @return @c true on success; @c false on allocation failure.
-     */
     bool appendBody(const std::byte* data, std::size_t size) noexcept {
         if (!data || size == 0) {
             return true;
@@ -171,18 +133,10 @@ public:
         }
     }
 
-    /**
-     * @brief Returns the number of decoded non-pseudo request headers.
-     */
     [[nodiscard]] std::size_t headerCount() const noexcept {
         return m_headerCount;
     }
 
-    /**
-     * @brief Retrieves the request header at index @p index as a non-owning view.
-     * @param[in] index Header index in `[0, headerCount())`.
-     * @return @ref Http2HeaderField view, or empty view if @p index is out of bounds.
-     */
     [[nodiscard]] Http2HeaderField headerAt(std::size_t index) const noexcept {
         if (index >= m_headerCount) [[unlikely]] {
             return Http2HeaderField {};
@@ -194,11 +148,6 @@ public:
         };
     }
 
-    /**
-     * @brief Looks up the first request header value matching @p name (lowercase).
-     * @param[in] name Lowercase header name to search for (e.g. "content-type").
-     * @return Header value view if found, or empty @c std::string_view otherwise.
-     */
     [[nodiscard]] std::string_view findHeader(std::string_view name) const noexcept {
         for (std::size_t i = 0; i < m_headerCount; ++i) {
             const Http2HeaderField hdr = headerAt(i);
@@ -210,22 +159,80 @@ public:
     }
 
     /**
-     * @brief Returns a pointer to the contiguous request body bytes.
+     * @brief Parses @c 3gpp-sbi-max-rsp-time in milliseconds (3GPP TS 29.500), or @c 0 if absent/invalid.
      */
+    [[nodiscard]] std::uint32_t sbiMaxRspTimeMs() const noexcept {
+        const std::string_view raw = findHeader(SbiHeaders::kMaxRspTime);
+        if (raw.empty()) {
+            return 0U;
+        }
+        std::uint64_t parsed = 0;
+        for (const char ch : raw) {
+            if (ch < '0' || ch > '9') {
+                return 0U;
+            }
+            parsed = (parsed * 10U) + static_cast<std::uint64_t>(ch - '0');
+            if (parsed > 0xFFFFFFFFULL) {
+                return 0xFFFFFFFFU;
+            }
+        }
+        return static_cast<std::uint32_t>(parsed);
+    }
+
+    /**
+     * @brief Parses @c 3gpp-sbi-message-priority in `[0, 31]` (lower = higher priority), or `-1` if absent/invalid.
+     */
+    [[nodiscard]] int sbiMessagePriority() const noexcept {
+        const std::string_view raw = findHeader(SbiHeaders::kMessagePriority);
+        if (raw.empty() || raw.size() > 2U) {
+            return -1;
+        }
+        int val = 0;
+        for (const char ch : raw) {
+            if (ch < '0' || ch > '9') {
+                return -1;
+            }
+            val = (val * 10) + (ch - '0');
+        }
+        return (val >= 0 && val <= 31) ? val : -1;
+    }
+
+    /**
+     * @brief Returns @c 3gpp-sbi-sender-timestamp header value view, if present.
+     */
+    [[nodiscard]] std::string_view sbiSenderTimestamp() const noexcept {
+        return findHeader(SbiHeaders::kSenderTimestamp);
+    }
+
+    /**
+     * @brief Returns @c 3gpp-sbi-target-apiroot header value view (used in indirect SCP routing).
+     */
+    [[nodiscard]] std::string_view sbiTargetApiRoot() const noexcept {
+        return findHeader(SbiHeaders::kTargetApiRoot);
+    }
+
+    /**
+     * @brief Returns @c 3gpp-sbi-callback header value view (used in SBI notification callbacks).
+     */
+    [[nodiscard]] std::string_view sbiCallbackName() const noexcept {
+        return findHeader(SbiHeaders::kCallback);
+    }
+
+    /**
+     * @brief Returns @c authorization header value view (e.g. OAuth2 Bearer token per 3GPP TS 33.501).
+     */
+    [[nodiscard]] std::string_view authorization() const noexcept {
+        return findHeader("authorization");
+    }
+
     [[nodiscard]] const std::byte* bodyData() const noexcept {
         return m_body.data();
     }
 
-    /**
-     * @brief Returns the size of the request body in bytes.
-     */
     [[nodiscard]] std::size_t bodySize() const noexcept {
         return m_body.size();
     }
 
-    /**
-     * @brief Returns the request body interpreted as a @c std::string_view.
-     */
     [[nodiscard]] std::string_view bodyAsStringView() const noexcept {
         return std::string_view(reinterpret_cast<const char*>(m_body.data()), m_body.size());
     }
@@ -246,7 +253,10 @@ private:
     bool storeArenaSlice(std::string_view value, ValueSlice& outSlice) noexcept {
         try {
             const auto offset = static_cast<std::uint32_t>(m_headerArena.size());
-            m_headerArena.insert(m_headerArena.end(), value.begin(), value.end());
+            if (!value.empty()) {
+                m_headerArena.resize(offset + value.size());
+                std::memcpy(m_headerArena.data() + offset, value.data(), value.size());
+            }
             outSlice = ValueSlice {offset, static_cast<std::uint16_t>(value.size())};
             return true;
         } catch (...) {

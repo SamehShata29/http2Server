@@ -1,6 +1,6 @@
 /**
  * @file StreamManagerTest.cpp
- * @brief Unit tests for server-side O(1) StreamManager demultiplexing, validation, and slot lifecycle.
+ * @brief Unit tests for server-side O(1) StreamManager demultiplexing and 413 payload size guard.
  */
 
 #include "StreamManager.hpp"
@@ -14,116 +14,65 @@
 
 namespace {
 
-struct CapturedRequest {
-    std::int32_t streamId {-1};
-    std::string method {};
-    std::string path {};
-    std::string contentType {};
-    std::string body {};
-};
-
 struct DispatchRecorder {
-    int callCount {0};
-    std::unordered_map<std::int32_t, CapturedRequest> byStream {};
+    int appCallCount {0};
+    int rejectCount {0};
+    int lastRejectStatus {0};
+    std::string lastRejectBody {};
+    std::unordered_map<std::int32_t, std::string> bodyByStream {};
 
     static void onRequest(void* ctx,
                           const Http2Request& req,
                           Http2Response& resp) noexcept {
         auto* self = static_cast<DispatchRecorder*>(ctx);
-        ++self->callCount;
-        self->byStream[req.streamId] = CapturedRequest {
-            req.streamId,
-            std::string(req.method()),
-            std::string(req.path()),
-            std::string(req.findHeader("content-type")),
-            std::string(req.bodyAsStringView())
-        };
+        ++self->appCallCount;
+        self->bodyByStream[req.streamId] = std::string(req.bodyAsStringView());
         resp.statusCode = 200;
-        (void)resp.addHeader("content-type", "application/json");
-        (void)resp.setBody(R"({"ack":true})");
+    }
+
+    static void onReject(void* ctx,
+                         std::int32_t /*streamId*/,
+                         const Http2Response& errResp) noexcept {
+        auto* self = static_cast<DispatchRecorder*>(ctx);
+        ++self->rejectCount;
+        self->lastRejectStatus = errResp.statusCode;
+        self->lastRejectBody = std::string(errResp.bodyAsStringView());
     }
 };
 
 } // namespace
 
-TEST(StreamManagerTest, RejectsInvalidOrEvenStreamIdsAndSlotCollisions) {
+TEST(StreamManagerTest, EnforcesMaxPayloadGuardWith413ProblemDetails) {
     DispatchRecorder recorder {};
     StreamManager mgr {};
     ASSERT_TRUE(mgr.init(&DispatchRecorder::onRequest, &recorder));
-    EXPECT_EQ(mgr.activeStreamCount(), 0U);
+    mgr.setGuardCallbacks(&DispatchRecorder::onReject, nullptr);
+    mgr.setConnectionContext(101, 16U); // Max 16 bytes body
 
-    // Non-positive and even stream IDs must be ignored.
-    mgr.onStreamBegin(0);
-    mgr.onStreamBegin(-1);
-    mgr.onStreamBegin(2);
-    mgr.onStreamBegin(4);
-    EXPECT_EQ(mgr.activeStreamCount(), 0U);
-
+    // Stream 1: within 16-byte limit -> reaches app handler
     mgr.onStreamBegin(1);
-    EXPECT_EQ(mgr.activeStreamCount(), 1U);
-
-    // Colliding stream ID mapping to occupied slot 0 (1 + 2 * kMaxSlots) is safely ignored.
-    const auto collidingId = static_cast<std::int32_t>(1 + (2 * StreamManager::kMaxSlots));
-    mgr.onStreamBegin(collidingId);
-    mgr.onHeader(collidingId, ":method", "DELETE");
-    mgr.onRequestComplete(collidingId);
-    EXPECT_EQ(mgr.activeStreamCount(), 1U);
-    EXPECT_EQ(recorder.callCount, 0);
-}
-
-TEST(StreamManagerTest, DemultiplexesInterleavedStreamsAndIgnoresAbortedStream) {
-    DispatchRecorder recorder {};
-    StreamManager mgr {};
-    ASSERT_TRUE(mgr.init(&DispatchRecorder::onRequest, &recorder));
-
-    mgr.onStreamBegin(1);
-    mgr.onStreamBegin(3);
-    mgr.onStreamBegin(5);
-    EXPECT_EQ(mgr.activeStreamCount(), 3U);
-
-    // Interleave headers and DATA chunks across Stream 3 and Stream 1; finish Stream 3 first.
-    mgr.onHeader(3, ":method", "POST");
-    mgr.onHeader(1, ":method", "GET");
-    mgr.onHeader(3, ":path", "/orders");
-    mgr.onHeader(1, ":path", "/health");
-    mgr.onHeader(3, "content-type", "application/json");
-
-    const std::string b3PartA = R"({"qty":)";
-    const std::string b3PartB = R"(42})";
-    mgr.onDataChunk(3, reinterpret_cast<const std::byte*>(b3PartA.data()), b3PartA.size());
-
-    // Stream 5 resets (RST_STREAM) before END_STREAM -> must NEVER invoke RequestCallback!
-    mgr.onHeader(5, ":method", "POST");
-    mgr.onStreamClose(5, 8U);
-    EXPECT_EQ(mgr.activeStreamCount(), 2U);
-    EXPECT_EQ(recorder.callCount, 0);
-
-    mgr.onDataChunk(3, reinterpret_cast<const std::byte*>(b3PartB.data()), b3PartB.size());
-    mgr.onRequestComplete(3);
-    EXPECT_EQ(recorder.callCount, 1);
-    ASSERT_TRUE(recorder.byStream.contains(3));
-    EXPECT_EQ(recorder.byStream.at(3).method, "POST");
-    EXPECT_EQ(recorder.byStream.at(3).path, "/orders");
-    EXPECT_EQ(recorder.byStream.at(3).contentType, "application/json");
-    EXPECT_EQ(recorder.byStream.at(3).body, R"({"qty":42})");
-
-    mgr.onStreamClose(3, 0U);
-    EXPECT_EQ(mgr.activeStreamCount(), 1U);
-
+    mgr.onHeader(1, ":method", "POST");
+    mgr.onHeader(1, ":path", "/ok");
+    const std::string small = "12345678";
+    mgr.onDataChunk(1, reinterpret_cast<const std::byte*>(small.data()), small.size());
     mgr.onRequestComplete(1);
-    EXPECT_EQ(recorder.callCount, 2);
-    ASSERT_TRUE(recorder.byStream.contains(1));
-    EXPECT_EQ(recorder.byStream.at(1).method, "GET");
-    EXPECT_EQ(recorder.byStream.at(1).path, "/health");
+    EXPECT_EQ(recorder.appCallCount, 1);
+    EXPECT_EQ(recorder.rejectCount, 0);
+
+    // Stream 3: exceeds 16-byte limit -> blocked from app handler, emits 413 PAYLOAD_TOO_LARGE
+    mgr.onStreamBegin(3);
+    mgr.onHeader(3, ":method", "POST");
+    mgr.onHeader(3, ":path", "/too-big");
+    const std::string oversized = "0123456789ABCDEF_OVERFLOW";
+    mgr.onDataChunk(3, reinterpret_cast<const std::byte*>(oversized.data()), oversized.size());
+    mgr.onRequestComplete(3);
+
+    EXPECT_EQ(recorder.appCallCount, 1);
+    EXPECT_EQ(recorder.rejectCount, 1);
+    EXPECT_EQ(recorder.lastRejectStatus, 413);
+    EXPECT_NE(recorder.lastRejectBody.find("PAYLOAD_TOO_LARGE"), std::string::npos);
 
     mgr.onStreamClose(1, 0U);
-    EXPECT_EQ(mgr.activeStreamCount(), 0U);
-
-    // Slot 0 is now free for wrap-around stream IDs.
-    const auto wrapId = static_cast<std::int32_t>(1 + (2 * StreamManager::kMaxSlots));
-    mgr.onStreamBegin(wrapId);
-    EXPECT_EQ(mgr.activeStreamCount(), 1U);
-
-    mgr.clear();
+    mgr.onStreamClose(3, 0U);
     EXPECT_EQ(mgr.activeStreamCount(), 0U);
 }

@@ -17,17 +17,6 @@ struct nghttp2_session;
 /**
  * @class NgHttp2Engine
  * @brief RAII C++ adapter encapsulating a server @c nghttp2_session behind @ref IHttp2Engine.
- *
- * @par Responsibilities:
- * - Manages the lifecycle of an underlying server-mode @c nghttp2_session instance.
- * - Serializes outbound HTTP/2 responses and control frames via @c nghttp2_session_mem_send2.
- * - Decodes inbound client connection preface and byte streams via @c nghttp2_session_mem_recv2,
- *   forwarding stream start, headers, data chunks, request completion, and stream closure events
- *   to @ref IHttp2EngineListener.
- * - Hides all @c nghttp2 C types, macros, and static C callback functions inside the @c .cpp file.
- *
- * @warning Not thread-safe. All calls on a single @c NgHttp2Engine instance must execute on a
- *          single reactor/owner thread.
  */
 class NgHttp2Engine final : public IHttp2Engine {
 public:
@@ -36,15 +25,7 @@ public:
      */
     struct StreamBodyBuffer;
 
-    /**
-     * @brief Constructs an uninitialized NgHttp2Engine instance.
-     * @note Call @ref init before feeding client bytes or submitting responses.
-     */
     NgHttp2Engine() noexcept = default;
-
-    /**
-     * @brief Destructor. Releases the underlying @c nghttp2_session resource if initialized.
-     */
     ~NgHttp2Engine() noexcept override;
 
     NgHttp2Engine(const NgHttp2Engine&) = delete;
@@ -53,29 +34,25 @@ public:
     NgHttp2Engine& operator=(NgHttp2Engine&&) = delete;
 
     /**
+     * @brief Configures local HTTP/2 @c SETTINGS parameters applied on the next @ref init call.
+     */
+    void configureSettings(std::uint32_t maxConcurrentStreams,
+                           std::uint32_t initialWindowSize) noexcept {
+        if (maxConcurrentStreams > 0) {
+            m_maxConcurrentStreams = maxConcurrentStreams;
+        }
+        if (initialWindowSize > 0) {
+            m_initialWindowSize = initialWindowSize;
+        }
+    }
+
+    /**
      * @brief Initializes the @c nghttp2 server session, binds callbacks, and queues @c SETTINGS.
-     *
-     * If a previous session was active, it is cleanly destroyed before re-initializing.
-     *
-     * @param[in] listener Pointer to the observer receiving decoded HTTP/2 request events.
-     *                     Must not be @c nullptr and must outlive this engine's active session.
-     * @return @c true if the @c nghttp2 server session and initial @c SETTINGS frame were queued;
-     *         @c false on allocation failure or invalid @p listener.
      */
     [[nodiscard]] bool init(IHttp2EngineListener* listener) noexcept override;
 
     /**
      * @brief Submits an HTTP/2 response on @p streamId to @c nghttp2.
-     *
-     * Converts @p headers into @c nghttp2_nv entries, attaches @p body (if non-empty),
-     * and queues @c HEADERS (and @c DATA) frames via @c nghttp2_submit_response2.
-     *
-     * @param[in] streamId    Positive odd client-initiated stream ID to respond on.
-     * @param[in] headers     Array starting with @c :status followed by regular response headers.
-     * @param[in] headerCount Number of header fields in @p headers.
-     * @param[in] body        Optional pointer to contiguous response body bytes.
-     * @param[in] bodySize    Size of @p body in bytes.
-     * @return @c true if queued in @c nghttp2; @c false on invalid arguments or protocol state error.
      */
     [[nodiscard]] bool submitResponse(std::int32_t streamId,
                                       const Http2HeaderField* headers,
@@ -84,27 +61,39 @@ public:
                                       std::size_t bodySize = 0) noexcept override;
 
     /**
+     * @brief Submits a keepalive/liveness @c PING frame with an 8-byte opaque payload.
+     */
+    [[nodiscard]] bool submitPing(std::uint64_t opaquePayload = 0) noexcept override;
+
+    /**
+     * @brief Submits a preliminary RFC 9113 @c GOAWAY shutdown notice (@c last_stream_id = 2^31 - 1).
+     */
+    [[nodiscard]] bool submitShutdownNotice() noexcept override;
+
+    /**
+     * @brief Submits a @c GOAWAY frame carrying @c nghttp2_session_get_last_proc_stream_id.
+     */
+    [[nodiscard]] bool submitGoaway(std::uint32_t errorCode = 0) noexcept override;
+
+    /**
+     * @brief Submits a @c RST_STREAM frame for @p streamId.
+     */
+    [[nodiscard]] bool submitRstStream(std::int32_t streamId,
+                                       std::uint32_t errorCode = 8) noexcept override;
+
+    /**
      * @brief Feeds raw received client TCP bytes into @c nghttp2_session_mem_recv2.
-     *
-     * @param[in] data Pointer to the contiguous buffer of received network bytes.
-     * @param[in] size Number of bytes in @p data.
-     * @return @c true if @c nghttp2 consumed the buffer without fatal error; @c false otherwise.
      */
     [[nodiscard]] bool feedData(const std::byte* data,
                                 std::size_t size) noexcept override;
 
     /**
      * @brief Pulls the next contiguous block of serialized HTTP/2 bytes via @c nghttp2_session_mem_send2.
-     *
-     * @param[out] outData Receives a pointer to @c nghttp2's internal outbound frame buffer,
-     *                     or @c nullptr if no bytes are pending or an error occurred.
-     * @return Number of bytes ready to transmit (> 0), or @c 0 when outbound queue is empty.
      */
     [[nodiscard]] std::size_t popOutboundData(const std::byte*& outData) noexcept override;
 
     /**
      * @brief Checks whether @c nghttp2 still wants to read or write on the session.
-     * @return @c true if the session is initialized and active; @c false otherwise.
      */
     [[nodiscard]] bool isAlive() const noexcept override;
 
@@ -122,7 +111,6 @@ public:
 
     /**
      * @brief Releases any buffered outbound response body associated with a closed stream.
-     * @param[in] streamId Identifier of the closed HTTP/2 stream.
      */
     void releaseStreamBody(std::int32_t streamId) noexcept;
 

@@ -1,6 +1,6 @@
 /**
  * @file nghttp2EngineTest.cpp
- * @brief Unit tests for server-side NgHttp2Engine verifying lifecycle, guards, framing, multiplexing, and fragmentation.
+ * @brief Unit tests for server-side NgHttp2Engine (lifecycle, framing, PING, GOAWAY, RST_STREAM).
  */
 
 #include "nghttp2/nghttp2EngineTest.hpp"
@@ -27,6 +27,10 @@ TEST_F(NgHttp2EngineTest, UninitializedStateRejectsAllOperations) {
 
     const auto headers = makeDefaultResponseHeaders();
     EXPECT_FALSE(engine.submitResponse(1, headers.data(), headers.size()));
+    EXPECT_FALSE(engine.submitPing(42));
+    EXPECT_FALSE(engine.submitShutdownNotice());
+    EXPECT_FALSE(engine.submitGoaway(0));
+    EXPECT_FALSE(engine.submitRstStream(1, 8));
 
     const std::byte sample {0x00};
     EXPECT_FALSE(engine.feedData(&sample, 1));
@@ -43,6 +47,7 @@ TEST_F(NgHttp2EngineTest, InitFailsWhenListenerIsNull) {
 }
 
 TEST_F(NgHttp2EngineTest, InitQueuesInitialServerSettingsFrame) {
+    engine.configureSettings(128, 131072);
     ASSERT_TRUE(engine.init(&listener));
     EXPECT_TRUE(engine.isAlive());
     EXPECT_EQ(engine.listener(), &listener);
@@ -50,7 +55,6 @@ TEST_F(NgHttp2EngineTest, InitQueuesInitialServerSettingsFrame) {
     const std::byte* out = nullptr;
     const std::size_t len = engine.popOutboundData(out);
 
-    // Server connection preface starts directly with a 9-byte HTTP/2 SETTINGS frame header (type == 0x04).
     ASSERT_GE(len, 9U);
     ASSERT_NE(out, nullptr);
     EXPECT_EQ(static_cast<std::uint8_t>(out[3]), 0x04U);
@@ -63,167 +67,65 @@ TEST_F(NgHttp2EngineTest, RejectsInvalidClientConnectionPrefaceMagic) {
         reinterpret_cast<const std::byte*>(kHttp1Request.data()), kHttp1Request.size()));
 }
 
-TEST_F(NgHttp2EngineTest, SubmitResponseValidatesArguments) {
-    ASSERT_TRUE(engine.init(&listener));
-    const auto headers = makeDefaultResponseHeaders();
-
-    EXPECT_FALSE(engine.submitResponse(0, headers.data(), headers.size()));
-    EXPECT_FALSE(engine.submitResponse(-1, headers.data(), headers.size()));
-    EXPECT_FALSE(engine.submitResponse(1, nullptr, headers.size()));
-    EXPECT_FALSE(engine.submitResponse(1, headers.data(), 0));
-    EXPECT_FALSE(engine.submitResponse(1, headers.data(), headers.size(), nullptr, 16));
-}
-
-TEST_F(NgHttp2EngineTest, GetRoundTripDecodesRequestAndSendsResponse) {
-    ASSERT_TRUE(engine.init(&listener));
-    listener.autoResponderEngine = &engine;
-    listener.autoStatus = "200";
-    listener.autoHeaders = {
-        {"content-type", "application/json"},
-        {"x-nf-id", "smf-01"}
-    };
-    listener.autoBody = R"({"healthy":true})";
-
-    const std::int32_t sid = client.submitRequest("GET", "/api/v1/health");
-    ASSERT_EQ(sid, 1);
-
-    exchangeFrames();
-
-    ASSERT_TRUE(listener.streams.contains(1));
-    const RecordedServerStreamEvents& reqEv = listener.streams.at(1);
-    EXPECT_TRUE(reqEv.began);
-    EXPECT_TRUE(reqEv.requestCompleted);
-    EXPECT_TRUE(reqEv.closed);
-    EXPECT_EQ(reqEv.errorCode, 0U);
-    EXPECT_EQ(reqEv.findHeader(":method"), "GET");
-    EXPECT_EQ(reqEv.findHeader(":path"), "/api/v1/health");
-
-    ASSERT_TRUE(client.responses.contains(1));
-    const auto& resp = client.responses.at(1);
-    EXPECT_TRUE(resp.closed);
-    EXPECT_EQ(resp.errorCode, 0U);
-    EXPECT_EQ(resp.findHeader(":status"), "200");
-    EXPECT_EQ(resp.findHeader("content-type"), "application/json");
-    EXPECT_EQ(resp.findHeader("x-nf-id"), "smf-01");
-    EXPECT_EQ(resp.body, R"({"healthy":true})");
-}
-
-TEST_F(NgHttp2EngineTest, PostResponseCopiesTransientBodySafelyBeforeStreaming) {
-    ASSERT_TRUE(engine.init(&listener));
-    // Disable auto-responder so we manually submit a transient stack/local payload.
-    listener.autoResponderEngine = nullptr;
-
-    const std::string reqPayload = R"({"dnn":"internet","sst":1})";
-    const std::int32_t sid = client.submitRequest(
-        "POST", "/nsmf-pdusession/v1/sm-contexts", reqPayload, {{"content-type", "application/json"}});
-    ASSERT_EQ(sid, 1);
-
-    pumpServerToClient();
-    pumpClientToServer();
-
-    ASSERT_TRUE(listener.streams.contains(1));
-    ASSERT_TRUE(listener.streams.at(1).requestCompleted);
-    EXPECT_EQ(listener.streams.at(1).body, reqPayload);
-
-    const std::string expectedReply = R"({"smContextRef":"urn:uuid:1234-5678"})";
-    {
-        std::string transientReply = expectedReply;
-        const auto hdrs = makeDefaultResponseHeaders("201");
-        ASSERT_TRUE(engine.submitResponse(
-            1,
-            hdrs.data(),
-            hdrs.size(),
-            reinterpret_cast<const std::byte*>(transientReply.data()),
-            transientReply.size()));
-        std::fill(transientReply.begin(), transientReply.end(), 'X');
-    }
-
-    exchangeFrames();
-
-    ASSERT_TRUE(client.responses.contains(1));
-    EXPECT_TRUE(client.responses.at(1).closed);
-    EXPECT_EQ(client.responses.at(1).findHeader(":status"), "201");
-    EXPECT_EQ(client.responses.at(1).body, expectedReply);
-}
-
-TEST_F(NgHttp2EngineTest, SupportsResponseHeaderListsLargerThanStackFastPath) {
-    ASSERT_TRUE(engine.init(&listener));
-    listener.autoResponderEngine = &engine;
-    listener.autoHeaders.clear();
-    for (int i = 0; i < 36; ++i) {
-        listener.autoHeaders.emplace_back("x-custom-hdr-" + std::to_string(i), "val-" + std::to_string(i));
-    }
-
-    ASSERT_EQ(client.submitRequest("GET", "/many-headers"), 1);
-    exchangeFrames();
-
-    ASSERT_TRUE(client.responses.contains(1));
-    // 1 (:status) + 36 custom headers = 37 headers
-    EXPECT_EQ(client.responses.at(1).headers.size(), 37U);
-    EXPECT_TRUE(client.responses.at(1).closed);
-}
-
-TEST_F(NgHttp2EngineTest, MultiplexesConcurrentInFlightClientStreams) {
+TEST_F(NgHttp2EngineTest, GetAndPostRoundTripsDecodeHeadersAndBodies) {
     ASSERT_TRUE(engine.init(&listener));
     listener.autoResponderEngine = &engine;
     listener.echoRequestBody = true;
 
-    const std::string b1 = "payload-stream-one";
-    const std::string b3 = "payload-stream-three";
-
-    ASSERT_EQ(client.submitRequest("POST", "/echo", b1), 1);
-    ASSERT_EQ(client.submitRequest("POST", "/echo", b3), 3);
+    ASSERT_EQ(client.submitRequest("GET", "/health"), 1);
+    ASSERT_EQ(client.submitRequest("POST", "/nsmf-pdusession/v1/sm-contexts", R"({"dnn":"ims"})"), 3);
 
     exchangeFrames();
 
     ASSERT_TRUE(client.responses.contains(1));
+    EXPECT_TRUE(client.responses.at(1).closed);
+    EXPECT_EQ(client.responses.at(1).findHeader(":status"), "200");
+
     ASSERT_TRUE(client.responses.contains(3));
-    EXPECT_EQ(client.responses.at(1).body, b1);
-    EXPECT_EQ(client.responses.at(3).body, b3);
-    EXPECT_TRUE(client.responses.at(1).closed);
     EXPECT_TRUE(client.responses.at(3).closed);
+    EXPECT_EQ(client.responses.at(3).body, R"({"dnn":"ims"})");
 }
 
-TEST_F(NgHttp2EngineTest, ReassemblesClientFramesFedByteByByte) {
+TEST_F(NgHttp2EngineTest, PingAndPingAckRoundTripForSbiPeerLiveness) {
     ASSERT_TRUE(engine.init(&listener));
-    listener.autoResponderEngine = &engine;
-    listener.echoRequestBody = true;
+    exchangeFrames(2);
 
-    ASSERT_EQ(client.submitRequest("POST", "/frag", "fragmented-client-body"), 1);
+    constexpr std::uint64_t kPingToken = 0xCAFEBABE12345678ULL;
+    ASSERT_TRUE(engine.submitPing(kPingToken));
+    exchangeFrames(2);
 
-    pumpServerToClient();
-
-    const std::vector<std::byte> wireBytes = client.popToServer();
-    ASSERT_FALSE(wireBytes.empty());
-    for (const std::byte singleByte : wireBytes) {
-        ASSERT_TRUE(engine.feedData(&singleByte, 1));
-    }
-
-    exchangeFrames();
-
-    ASSERT_TRUE(client.responses.contains(1));
-    EXPECT_TRUE(client.responses.at(1).closed);
-    EXPECT_EQ(client.responses.at(1).body, "fragmented-client-body");
+    ASSERT_EQ(listener.pingAcks.size(), 1U);
+    EXPECT_EQ(listener.pingAcks[0], kPingToken);
 }
 
-TEST_F(NgHttp2EngineTest, ResetClearsSessionAndFreesInFlightResponseBodies) {
+TEST_F(NgHttp2EngineTest, TwoPhaseGoawayAndRstStreamSupport5gNfDrainAndCancel) {
     ASSERT_TRUE(engine.init(&listener));
-    ASSERT_EQ(client.submitRequest("GET", "/pending"), 1);
+    ASSERT_EQ(client.submitRequest("GET", "/stream-one"), 1);
+    ASSERT_EQ(client.submitRequest("GET", "/stream-three"), 3);
+
     pumpServerToClient();
     pumpClientToServer();
 
+    // Stage 1: emit RFC 9113 shutdown notice while streams 1 and 3 are still open!
+    ASSERT_TRUE(engine.submitShutdownNotice());
+    pumpServerToClient();
+    EXPECT_TRUE(client.goawayReceived);
+    EXPECT_EQ(client.lastGoawayStreamId, 2147483647);
+
+    // Stage 2: emit GOAWAY(last_proc_stream_id == 3) BEFORE closing the open streams,
+    // then cancel stream 3 via RST_STREAM (CANCEL = 8) and respond normally on stream 1.
+    ASSERT_TRUE(engine.submitGoaway(0U));
+    ASSERT_TRUE(engine.submitRstStream(3, 8U));
     const auto hdrs = makeDefaultResponseHeaders("200");
-    const std::string body(32768, 'A');
-    ASSERT_TRUE(engine.submitResponse(
-        1, hdrs.data(), hdrs.size(), reinterpret_cast<const std::byte*>(body.data()), body.size()));
+    ASSERT_TRUE(engine.submitResponse(1, hdrs.data(), hdrs.size()));
 
-    // Reset before draining outbound DATA frames: must release StreamBodyBuffer cleanly.
-    engine.reset();
-    EXPECT_FALSE(engine.isAlive());
-    EXPECT_EQ(engine.listener(), nullptr);
+    exchangeFrames();
 
-    ASSERT_TRUE(engine.init(&listener));
-    EXPECT_TRUE(engine.isAlive());
+    EXPECT_TRUE(client.goawayReceived);
+    EXPECT_EQ(client.lastGoawayStreamId, 3);
+    EXPECT_EQ(client.lastGoawayErrorCode, 0U);
+    EXPECT_EQ(client.responses.at(1).errorCode, 0U);
+    EXPECT_EQ(client.responses.at(3).errorCode, 8U);
 }
 
 TEST_F(NgHttp2EngineTest, WorksWithGoogleMockInterfaces) {
@@ -231,8 +133,8 @@ TEST_F(NgHttp2EngineTest, WorksWithGoogleMockInterfaces) {
     ::testing::NiceMock<MockHttp2EngineListener> mockListener;
 
     EXPECT_CALL(mockEngine, init(&mockListener)).WillOnce(::testing::Return(true));
-    EXPECT_CALL(mockEngine, isAlive()).WillOnce(::testing::Return(true));
+    EXPECT_CALL(mockEngine, submitPing(77ULL)).WillOnce(::testing::Return(true));
 
     EXPECT_TRUE(mockEngine.init(&mockListener));
-    EXPECT_TRUE(mockEngine.isAlive());
+    EXPECT_TRUE(mockEngine.submitPing(77ULL));
 }

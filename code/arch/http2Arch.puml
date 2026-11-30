@@ -1,16 +1,18 @@
 @startuml http2Arch
-title HTTP/2 Server Architecture (High-Level)
+title 5G Core SBI HTTP/2 Server Architecture (High-Level)
 
 skinparam packageStyle rectangle
 skinparam shadowing false
 hide empty members
 
-package "HTTP/2 Server Layer" {
+package "HTTP/2 & 5G SBI Server Layer" {
     interface IHttp2Server
     class Http2Server
     class Http2ServerConfig
+    class AsyncResponseQueue
     class Http2Request
     class Http2Response
+    class SbiProblemDetails
     class StreamManager
 
     interface IHttp2Engine
@@ -22,7 +24,7 @@ package "nghttp2 Adapter Layer" #F5F5F5 {
     class "nghttp2 (C Library)" as nghttp2 <<external>>
 }
 
-package "Transport Layer (epoll)" #EEF6FF {
+package "Transport Layer (epoll + timerfd + eventfd)" #EEF6FF {
     class TcpServer
     class TcpServerConfig
 }
@@ -32,11 +34,13 @@ IHttp2Server <|.. Http2Server : implements
 
 Http2Server *-- Http2ServerConfig
 Http2Server *-- TcpServer
-Http2Server *-- "0..N" IHttp2Engine : per-connection session
-Http2Server *-- "0..N" StreamManager : per-connection session
+Http2Server *-- AsyncResponseQueue : lock-free MPSC ring
+Http2Server *-- "0..N" IHttp2Engine : per-peer session
+Http2Server *-- "0..N" StreamManager : per-peer session
 
 IHttp2Server ..> Http2Request : delivers
-IHttp2Server ..> Http2Response : populates
+IHttp2Server ..> Http2Response : inline or async reply
+Http2Response ..> SbiProblemDetails : formats problem+json
 StreamManager o-- Http2Request
 StreamManager o-- Http2Response
 IHttp2EngineListener <|.. StreamManager : implements

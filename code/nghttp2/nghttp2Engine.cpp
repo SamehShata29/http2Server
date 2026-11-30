@@ -27,16 +27,8 @@ struct NgHttp2Engine::StreamBodyBuffer {
 
 namespace {
 
-/**
- * @brief Maximum number of HTTP/2 headers converted on the stack before falling back to heap.
- */
 constexpr std::size_t kStackHeaderCapacity = 32;
 
-/**
- * @brief Builds an @c nghttp2_nv key-value descriptor from a C++ @ref Http2HeaderField view.
- *
- * Uses @c NGHTTP2_NV_FLAG_NONE so @c nghttp2 copies header strings safely during submission.
- */
 [[nodiscard]] nghttp2_nv makeNv(const Http2HeaderField& field) noexcept {
     return nghttp2_nv {
         const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(field.name.data())),
@@ -47,11 +39,6 @@ constexpr std::size_t kStackHeaderCapacity = 32;
     };
 }
 
-/**
- * @brief Static C callback invoked by @c nghttp2 when a header block begins on a stream.
- *
- * Notifies @ref IHttp2EngineListener::onStreamBegin when a new client request stream opens.
- */
 int onBeginHeadersCallback(nghttp2_session* /*session*/,
                            const nghttp2_frame* frame,
                            void* userData) noexcept {
@@ -68,9 +55,6 @@ int onBeginHeadersCallback(nghttp2_session* /*session*/,
     return 0;
 }
 
-/**
- * @brief Static C callback invoked by @c nghttp2 for each decoded HTTP/2 request header field.
- */
 int onHeaderCallback(nghttp2_session* /*session*/,
                      const nghttp2_frame* frame,
                      const uint8_t* name,
@@ -92,9 +76,6 @@ int onHeaderCallback(nghttp2_session* /*session*/,
     return 0;
 }
 
-/**
- * @brief Static C callback invoked by @c nghttp2 when a request @c DATA frame payload chunk arrives.
- */
 int onDataChunkRecvCallback(nghttp2_session* /*session*/,
                             uint8_t /*flags*/,
                             int32_t streamId,
@@ -112,32 +93,35 @@ int onDataChunkRecvCallback(nghttp2_session* /*session*/,
     return 0;
 }
 
-/**
- * @brief Static C callback invoked by @c nghttp2 after any complete HTTP/2 frame is received.
- *
- * Detects @c NGHTTP2_FLAG_END_STREAM on client @c HEADERS or @c DATA frames and dispatches
- * @ref IHttp2EngineListener::onRequestComplete.
- */
 int onFrameRecvCallback(nghttp2_session* /*session*/,
                         const nghttp2_frame* frame,
                         void* userData) noexcept {
-    if (!frame || !userData || frame->hd.stream_id <= 0) {
+    if (!frame || !userData) {
         return 0;
     }
 
-    if ((frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
-        (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
-        auto* engine = static_cast<NgHttp2Engine*>(userData);
-        if (IHttp2EngineListener* listener = engine->listener()) {
-            listener->onRequestComplete(frame->hd.stream_id);
-        }
+    auto* engine = static_cast<NgHttp2Engine*>(userData);
+    IHttp2EngineListener* listener = engine->listener();
+    if (!listener) {
+        return 0;
     }
+
+    if (frame->hd.type == NGHTTP2_PING && (frame->hd.flags & NGHTTP2_FLAG_ACK) != 0) {
+        std::uint64_t opaquePayload = 0;
+        std::memcpy(&opaquePayload, frame->ping.opaque_data, sizeof(opaquePayload));
+        listener->onPingAck(opaquePayload);
+        return 0;
+    }
+
+    if (frame->hd.stream_id > 0 &&
+        (frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
+        (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
+        listener->onRequestComplete(frame->hd.stream_id);
+    }
+
     return 0;
 }
 
-/**
- * @brief Static C callback invoked by @c nghttp2 when a stream fully closes or resets.
- */
 int onStreamCloseCallback(nghttp2_session* /*session*/,
                           int32_t streamId,
                           uint32_t errorCode,
@@ -155,9 +139,6 @@ int onStreamCloseCallback(nghttp2_session* /*session*/,
     return 0;
 }
 
-/**
- * @brief Static C callback invoked by @c nghttp2 to pull chunks of an outbound response body.
- */
 nghttp2_ssize onReadBodyCallback(nghttp2_session* /*session*/,
                                  int32_t /*streamId*/,
                                  uint8_t* buf,
@@ -290,6 +271,44 @@ bool NgHttp2Engine::submitResponse(std::int32_t streamId,
     } catch (...) {
         return false;
     }
+}
+
+bool NgHttp2Engine::submitPing(std::uint64_t opaquePayload) noexcept {
+    if (!m_session) {
+        return false;
+    }
+
+    uint8_t payloadBytes[8] {};
+    std::memcpy(payloadBytes, &opaquePayload, sizeof(opaquePayload));
+    return nghttp2_submit_ping(m_session, NGHTTP2_FLAG_NONE, payloadBytes) == 0;
+}
+
+bool NgHttp2Engine::submitShutdownNotice() noexcept {
+    if (!m_session) {
+        return false;
+    }
+
+    return nghttp2_submit_shutdown_notice(m_session) == 0;
+}
+
+bool NgHttp2Engine::submitGoaway(std::uint32_t errorCode) noexcept {
+    if (!m_session) {
+        return false;
+    }
+
+    const int32_t lastProcStreamId = nghttp2_session_get_last_proc_stream_id(m_session);
+    return nghttp2_submit_goaway(
+               m_session, NGHTTP2_FLAG_NONE, lastProcStreamId, errorCode, nullptr, 0) == 0;
+}
+
+bool NgHttp2Engine::submitRstStream(std::int32_t streamId,
+                                    std::uint32_t errorCode) noexcept {
+    if (!m_session || streamId <= 0) {
+        return false;
+    }
+
+    releaseStreamBody(streamId);
+    return nghttp2_submit_rst_stream(m_session, NGHTTP2_FLAG_NONE, streamId, errorCode) == 0;
 }
 
 bool NgHttp2Engine::feedData(const std::byte* data,

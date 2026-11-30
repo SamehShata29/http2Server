@@ -22,19 +22,12 @@
  *
  * @par Threading Model (Single I/O Reactor Rule):
  * - **Reactor Thread:** Exactly one internal background @c epoll thread accepts incoming connections,
- *   reads incoming bytes, flushes any partial non-blocking writes, and invokes @ref TcpServerCallbacks.
- * - **Lock-Free Data Path:** All invocations of @ref send, @ref sendv, and @ref closeConnection for active
- *   clients are designed to execute directly on the reactor thread (inside callbacks) with zero mutexes.
- * - **Lifecycle Control:** Construction, @ref close, and destruction (@c ~TcpServer) are controlled by the
- *   owner thread; calling @ref close from inside a reactor callback is also safe (avoids self-join).
- *
- * @par Design Features:
- * - Generation-tagged 32-bit @c ConnectionId mapping directly to pre-allocated connection slots in O(1)
- *   via `connectionId & 0xFFFF` while preventing ABA/stale-handle collisions across reconnects.
- * - Direct C-style function pointer callbacks to eliminate @c std::function heap and virtual overhead.
- * - Zero-copy fast-path @c send / @c sendmsg directly to kernel buffers, with automatic non-blocking
- *   @c EPOLLOUT overflow buffering so a slow peer never stalls other clients on the reactor thread.
- * - @c eventfd shutdown signaling to wake blocking @c epoll_wait immediately during @ref close.
+ *   reads incoming bytes, flushes any partial non-blocking writes, processes @c eventfd wakeups and
+ *   @c timerfd ticks, and invokes @ref Callbacks.
+ * - **Cross-Thread Signaling:** External worker threads (such as 5G NF state machines) can safely call
+ *   @ref notifyWakeup at any time to wake the @c epoll thread in ~1 us and trigger @c onWakeup.
+ * - **Lifecycle Control:** Construction, @ref close, and destruction (@c ~TcpServer) are controlled by
+ *   the owner thread; calling @ref close from inside a reactor callback is also safe (avoids self-join).
  */
 class TcpServer final {
 public:
@@ -67,6 +60,16 @@ public:
     using DisconnectCallback = void (*)(void* userContext, ConnectionId connectionId) noexcept;
 
     /**
+     * @brief Callback invoked on the reactor thread when woken via @ref notifyWakeup.
+     */
+    using WakeupCallback = void (*)(void* userContext) noexcept;
+
+    /**
+     * @brief Callback invoked on the reactor thread on each configured @c tickIntervalMs expiration.
+     */
+    using TimerCallback = void (*)(void* userContext) noexcept;
+
+    /**
      * @struct Callbacks
      * @brief Bundle of C-style event callbacks notified by the @c epoll reactor thread.
      */
@@ -74,6 +77,8 @@ public:
         ConnectCallback onConnect {nullptr};       ///< Optional handler for newly accepted clients.
         ReceiveCallback onData {nullptr};          ///< Handler for received client byte chunks.
         DisconnectCallback onDisconnect {nullptr}; ///< Optional handler for closed/disconnected clients.
+        WakeupCallback onWakeup {nullptr};         ///< Optional handler for cross-thread @c eventfd wakeups.
+        TimerCallback onTick {nullptr};            ///< Optional handler for periodic @c timerfd ticks.
     };
 
     /**
@@ -87,7 +92,7 @@ public:
      * @brief Constructs, binds, listens, and starts the background @c epoll reactor thread.
      *
      * @param[in] config      Listening address, port, slot capacity, and ULL tuning options.
-     * @param[in] callbacks   C-style lifecycle and data reception callbacks.
+     * @param[in] callbacks   C-style lifecycle, data, wakeup, and timer callbacks.
      * @param[in] userContext Opaque pointer forwarded to every callback invocation.
      */
     explicit TcpServer(const TcpServerConfig& config,
@@ -122,11 +127,6 @@ public:
      * Attempts an immediate zero-copy @c send(@c MSG_NOSIGNAL). If the kernel send buffer is
      * temporarily full (@c EAGAIN / @c EWOULDBLOCK), queues the remaining slice into the slot's
      * outbound buffer and arms @c EPOLLOUT so the reactor thread drains it asynchronously.
-     *
-     * @param[in] connectionId Target client connection identifier.
-     * @param[in] data         Pointer to contiguous bytes to transmit.
-     * @param[in] size         Number of bytes to send.
-     * @return @c true if sent (or queued for @c EPOLLOUT); @c false if connection is invalid or broken.
      */
     [[nodiscard]] bool send(ConnectionId connectionId,
                             const std::byte* data,
@@ -134,21 +134,20 @@ public:
 
     /**
      * @brief Transmits multiple non-contiguous buffers to a client via scatter-gather @c sendmsg.
-     *
-     * @param[in] connectionId Target client connection identifier.
-     * @param[in] iov          Array of @c iovec buffer descriptors.
-     * @param[in] iovcnt       Number of elements in @p iov.
-     * @return @c true if sent (or queued for @c EPOLLOUT); @c false on error.
      */
     [[nodiscard]] bool sendv(ConnectionId connectionId,
                              const iovec* iov,
                              int iovcnt) noexcept;
 
     /**
-     * @brief Closes a single active client connection and releases its slot.
+     * @brief Thread-safe wakeup signal causing the reactor thread to invoke @c Callbacks::onWakeup.
      *
-     * @param[in] connectionId Client connection identifier to close.
-     * @return @c true if the connection was active and closed; @c false if already closed/invalid.
+     * Safe to call concurrently from any number of producer/worker threads without locks.
+     */
+    void notifyWakeup() noexcept;
+
+    /**
+     * @brief Closes a single active client connection and releases its slot.
      */
     bool closeConnection(ConnectionId connectionId) noexcept;
 
@@ -185,6 +184,7 @@ private:
     static constexpr std::size_t kRxBufferSize = 64 * 1024;
     static constexpr std::size_t kMaxEpollEvents = 64;
     static constexpr std::size_t kMaxPendingTxBytes = 16 * (1 << 20);
+    static constexpr std::uint32_t kTimerToken = 0xFFFFFFFDU;
     static constexpr std::uint32_t kListenToken = 0xFFFFFFFEU;
     static constexpr std::uint32_t kWakeupToken = 0xFFFFFFFFU;
 
@@ -200,6 +200,8 @@ private:
 
     void initServer(const TcpServerConfig& config) noexcept;
     [[nodiscard]] bool bindAndListen(const TcpServerConfig& config) noexcept;
+    [[nodiscard]] bool setupTimerFd(std::uint32_t intervalMs) noexcept;
+    void applyThreadAffinity() const noexcept;
     [[nodiscard]] bool configureClientSocket(int clientFd) const noexcept;
     [[nodiscard]] ConnectionSlot* findSlot(ConnectionId connectionId) noexcept;
     [[nodiscard]] bool queuePendingTx(ConnectionSlot& slot,
@@ -223,6 +225,7 @@ private:
     UniqueFd m_listenSocket {};
     UniqueFd m_epollFd {};
     UniqueFd m_wakeupFd {};
+    UniqueFd m_timerFd {};
     std::uint16_t m_boundPort {0};
 
     std::vector<ConnectionSlot> m_slots {};

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -48,6 +49,8 @@ public:
     };
     std::string autoBody {R"({"ok":true})"};
     bool echoRequestBody {false};
+
+    std::vector<std::uint64_t> pingAcks {};
 
     void onStreamBegin(std::int32_t streamId) noexcept override {
         streams[streamId].began = true;
@@ -93,13 +96,13 @@ public:
         ev.errorCode = errorCode;
     }
 
+    void onPingAck(std::uint64_t opaquePayload) noexcept override {
+        pingAcks.push_back(opaquePayload);
+    }
+
     std::unordered_map<std::int32_t, RecordedServerStreamEvents> streams {};
 };
 
-/**
- * @class InMemoryHttp2Client
- * @brief Lightweight in-memory nghttp2 client session used to test server NgHttp2Engine wire framing.
- */
 class InMemoryHttp2Client {
 public:
     struct ReceivedResponse {
@@ -123,6 +126,7 @@ public:
         nghttp2_session_callbacks_new(&cbs);
         nghttp2_session_callbacks_set_on_header_callback(cbs, &onHeader);
         nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, &onDataChunk);
+        nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, &onFrameRecv);
         nghttp2_session_callbacks_set_on_stream_close_callback(cbs, &onStreamClose);
         nghttp2_session_client_new(&m_client, cbs, this);
         nghttp2_session_callbacks_del(cbs);
@@ -203,6 +207,9 @@ public:
     }
 
     std::unordered_map<std::int32_t, ReceivedResponse> responses {};
+    bool goawayReceived {false};
+    std::int32_t lastGoawayStreamId {-1};
+    std::uint32_t lastGoawayErrorCode {0xFFFFFFFFU};
 
 private:
     struct RequestBody {
@@ -239,6 +246,18 @@ private:
                            void* userData) {
         auto* self = static_cast<InMemoryHttp2Client*>(userData);
         self->responses[streamId].body.append(reinterpret_cast<const char*>(data), len);
+        return 0;
+    }
+
+    static int onFrameRecv(nghttp2_session*,
+                           const nghttp2_frame* frame,
+                           void* userData) {
+        if (frame->hd.type == NGHTTP2_GOAWAY) {
+            auto* self = static_cast<InMemoryHttp2Client*>(userData);
+            self->goawayReceived = true;
+            self->lastGoawayStreamId = frame->goaway.last_stream_id;
+            self->lastGoawayErrorCode = frame->goaway.error_code;
+        }
         return 0;
     }
 

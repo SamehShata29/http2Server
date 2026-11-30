@@ -12,11 +12,12 @@
 
 /**
  * @struct TcpServerConfig
- * @brief Encapsulates listening endpoint settings, concurrency limits, and ULL socket tuning options.
+ * @brief Encapsulates listening endpoint settings, concurrency limits, multi-core scaling,
+ *        and Ultra-Low-Latency (ULL) socket/thread tuning options.
  *
- * @note All ULL tuning parameters (busy polling, quick ACK, and buffer sizing)
+ * @note All ULL tuning parameters (busy polling, quick ACK, buffer sizing, and CPU affinity)
  * are best-effort optimizations. They may fail or be ignored by the OS/kernel without causing
- * connection acceptance to fail (e.g. if the process lacks @c CAP_NET_ADMIN privileges).
+ * server startup or connection acceptance to fail (e.g. if lacking @c CAP_NET_ADMIN).
  */
 struct TcpServerConfig {
     /**
@@ -38,6 +39,24 @@ struct TcpServerConfig {
      * @brief Allows binding to port 0 so the OS assigns an ephemeral port (useful for testing).
      */
     bool allowEphemeralPort {false};
+
+    /**
+     * @brief Enables @c SO_REUSEPORT so multiple reactor instances can share one port across CPU cores.
+     */
+    bool enableReusePort {false};
+
+    /**
+     * @brief Optional logical CPU core ID (`>= 0`) to pin the background @c epoll reactor thread to.
+     * @details Set to `-1` (default) to leave OS thread scheduling unrestricted.
+     */
+    int reactorCpuCore {-1};
+
+    /**
+     * @brief Optional periodic @c timerfd tick interval in milliseconds on the reactor thread.
+     * @details Set to `0` (default) to disable periodic timer ticks. Used by upper layers for
+     *          lock-free periodic health checks (such as HTTP/2 @c PING frames).
+     */
+    std::uint32_t tickIntervalMs {0};
 
     /**
      * @brief Kernel @c listen() pending connection backlog size.
@@ -71,7 +90,7 @@ struct TcpServerConfig {
     /**
      * @brief Enables aggressive 100% CPU non-blocking @c epoll_wait spin-polling on the I/O thread.
      * @details When @c true, polls @c epoll_wait with timeout @c 0 and CPU pause instructions.
-     *          When @c false, blocks cleanly in @c epoll_wait until network activity or shutdown wakeup.
+     *          When @c false, blocks cleanly in @c epoll_wait until network activity or wakeup.
      */
     bool spinPollRx {false};
 

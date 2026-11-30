@@ -5,24 +5,26 @@
 #include "Http2Response.hpp"
 
 #include <cstddef>
+#include <cstdint>
 
 /**
  * @file IHttp2Server.hpp
- * @brief Abstract C++ interface for an HTTP/2 server isolating upper layers (e.g. 5G SBI) from transport details.
+ * @brief Abstract C++ interface for a 5G Core SBI HTTP/2 server.
  */
 
 /**
  * @class IHttp2Server
- * @brief Pure virtual HTTP/2 server contract decoupling application handlers from @c NgHttp2Engine and @c TcpServer.
+ * @brief Pure virtual HTTP/2 server contract supporting both synchronous inline replies
+ *        and lock-free deferred asynchronous replies for chained 5G NF workflows.
  */
 class IHttp2Server {
 public:
     /**
-     * @brief Direct C-style callback invoked synchronously on the RX path when a client request finishes arriving.
+     * @brief Direct C-style callback invoked on the RX path when a client request finishes arriving.
      *
-     * @param[in]     userContext Caller-provided opaque pointer registered with @ref start.
-     * @param[in]     request     Decoded client HTTP/2 request (valid for the duration of the callback).
-     * @param[in,out] response    Response builder populated by the handler for immediate transmission.
+     * The handler may either populate @p response inline for immediate zero-queue transmission,
+     * or call @c response.defer() and later complete the stream from any NF worker thread via
+     * @ref submitResponseAsync.
      */
     using RequestCallback = void (*)(void* userContext,
                                      const Http2Request& request,
@@ -32,16 +34,37 @@ public:
 
     /**
      * @brief Binds the listening socket and starts accepting HTTP/2 cleartext (@c h2c) connections.
-     *
-     * @param[in] callback    Mandatory request handler invoked for every completed HTTP/2 request.
-     * @param[in] userContext Optional opaque pointer forwarded to @p callback.
-     * @return @c true if listening and reactor started; @c false on invalid config or bind error.
      */
     [[nodiscard]] virtual bool start(RequestCallback callback,
                                      void* userContext = nullptr) noexcept = 0;
 
     /**
-     * @brief Queries whether the HTTP/2 server is actively listening and processing connections.
+     * @brief Thread-safe, lock-free submission of a deferred HTTP/2 response from any NF worker thread.
+     *
+     * @param[in] connectionId Generation-tagged @c Http2Request::connectionId.
+     * @param[in] streamId     Client-initiated @c Http2Request::streamId.
+     * @param[in] response     Populated HTTP/2 response to transmit.
+     * @return @c true if enqueued and reactor signaled; @c false if server stopped or async ring is full.
+     */
+    [[nodiscard]] virtual bool submitResponseAsync(std::int32_t connectionId,
+                                                   std::int32_t streamId,
+                                                   const Http2Response& response) noexcept = 0;
+
+    /**
+     * @brief Initiates graceful 3GPP TS 29.500 HTTP/2 @c GOAWAY draining across all peer NFs/SCPs.
+     *
+     * Sends @c GOAWAY (@c NO_ERROR) so peers stop opening new streams on existing connections while
+     * allowing in-flight synchronous and deferred streams to finish cleanly.
+     */
+    virtual void initiateDrain() noexcept = 0;
+
+    /**
+     * @brief Initiates @c GOAWAY drain, waits up to @p timeoutMs for active streams to reach 0, then stops.
+     */
+    virtual bool drainAndStop(std::uint32_t timeoutMs) noexcept = 0;
+
+    /**
+     * @brief Queries whether the HTTP/2 server is actively running.
      */
     [[nodiscard]] virtual bool isRunning() const noexcept = 0;
 
@@ -57,7 +80,6 @@ public:
 
     /**
      * @brief Cleanly stops accepting connections, closes active client sessions, and joins the I/O thread.
-     * @return @c true if stopped cleanly; @c false otherwise.
      */
     virtual bool stop() noexcept = 0;
 };
