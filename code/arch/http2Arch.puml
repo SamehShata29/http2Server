@@ -1,0 +1,51 @@
+@startuml http2Arch
+title HTTP/2 Server Architecture (High-Level)
+
+skinparam packageStyle rectangle
+skinparam shadowing false
+hide empty members
+
+package "HTTP/2 Server Layer" {
+    interface IHttp2Server
+    class Http2Server
+    class Http2ServerConfig
+    class Http2Request
+    class Http2Response
+    class StreamManager
+
+    interface IHttp2Engine
+    interface IHttp2EngineListener
+}
+
+package "nghttp2 Adapter Layer" #F5F5F5 {
+    class NgHttp2Engine
+    class "nghttp2 (C Library)" as nghttp2 <<external>>
+}
+
+package "Transport Layer (epoll)" #EEF6FF {
+    class TcpServer
+    class TcpServerConfig
+}
+
+' Relationships
+IHttp2Server <|.. Http2Server : implements
+
+Http2Server *-- Http2ServerConfig
+Http2Server *-- TcpServer
+Http2Server *-- "0..N" IHttp2Engine : per-connection session
+Http2Server *-- "0..N" StreamManager : per-connection session
+
+IHttp2Server ..> Http2Request : delivers
+IHttp2Server ..> Http2Response : populates
+StreamManager o-- Http2Request
+StreamManager o-- Http2Response
+IHttp2EngineListener <|.. StreamManager : implements
+IHttp2Engine --> IHttp2EngineListener : notifies
+
+Http2ServerConfig *-- TcpServerConfig
+TcpServer ..> TcpServerConfig
+
+IHttp2Engine <|.. NgHttp2Engine : implements
+NgHttp2Engine --> nghttp2 : encapsulates C API
+
+@enduml
