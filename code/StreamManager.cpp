@@ -35,6 +35,7 @@ bool StreamManager::init(RequestCallback callback,
             slot.request.reset(-1, -1);
         }
 
+        m_replyDeadlineMs.fill(0);
         m_activeCount = 0;
         m_maxProbeDistance = 0;
         return true;
@@ -63,6 +64,7 @@ void StreamManager::onStreamBegin(std::int32_t streamId) noexcept {
         slot.payloadTooLarge = false;
         slot.receivedBodyBytes = 0;
         slot.request.reset(streamId, m_connectionId);
+        m_replyDeadlineMs[(home + distance) & (kMaxSlots - 1U)] = 0;
         ++m_activeCount;
         m_maxProbeDistance = std::max(m_maxProbeDistance, distance);
         return;
@@ -140,11 +142,13 @@ void StreamManager::onRequestComplete(std::int32_t streamId) noexcept {
 
 void StreamManager::onStreamClose(std::int32_t streamId,
                                   std::uint32_t /*errorCode*/) noexcept {
-    StreamSlot* slot = findActiveSlot(streamId);
-    if (!slot) [[unlikely]] {
+    const std::size_t idx = findSlotIndex(streamId);
+    if (idx == kNoSlot) [[unlikely]] {
         return;
     }
 
+    StreamSlot* slot = &m_slots[idx];
+    m_replyDeadlineMs[idx] = 0;
     slot->activeStreamId = -1;
     slot->dispatched = false;
     slot->payloadTooLarge = false;
@@ -184,8 +188,47 @@ void StreamManager::clear() noexcept {
         slot.request.reset(-1, -1);
     }
     m_scratchResponse.reset();
+    m_replyDeadlineMs.fill(0);
     m_activeCount = 0;
     m_maxProbeDistance = 0;
+}
+
+bool StreamManager::markDeferred(std::int32_t streamId, std::uint64_t deadlineMs) noexcept {
+    const std::size_t idx = findSlotIndex(streamId);
+    if (idx == kNoSlot || deadlineMs == 0) [[unlikely]] {
+        return false;
+    }
+    m_replyDeadlineMs[idx] = deadlineMs;
+    return true;
+}
+
+bool StreamManager::claimDeferredReply(std::int32_t streamId) noexcept {
+    const std::size_t idx = findSlotIndex(streamId);
+    if (idx == kNoSlot || m_replyDeadlineMs[idx] == 0) {
+        return false;
+    }
+    m_replyDeadlineMs[idx] = 0;
+    return true;
+}
+
+std::size_t StreamManager::takeExpiredDeferred(std::uint64_t nowMs,
+                                               std::int32_t* out,
+                                               std::size_t capacity) noexcept {
+    if (!out || m_activeCount == 0) {
+        return 0;
+    }
+
+    std::size_t count = 0;
+    for (std::size_t idx = 0; idx < kMaxSlots && count < capacity; ++idx) {
+        // Strictly after the deadline: millisecond timestamps are truncated, so "<=" could expire
+        // a stream up to 1 ms before its full timeout has passed.
+        const std::uint64_t deadline = m_replyDeadlineMs[idx];
+        if (deadline != 0 && deadline < nowMs) {
+            m_replyDeadlineMs[idx] = 0;
+            out[count++] = m_slots[idx].activeStreamId;
+        }
+    }
+    return count;
 }
 
 std::size_t StreamManager::findSlotIndex(std::int32_t streamId) const noexcept {
