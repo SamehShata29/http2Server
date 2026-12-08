@@ -119,6 +119,10 @@ private:
         Http2Request request {};
     };
 
+    /// Returned by findSlotIndex() when the stream has no slot.
+    static constexpr std::size_t kNoSlot = kMaxSlots;
+
+    [[nodiscard]] std::size_t findSlotIndex(std::int32_t streamId) const noexcept;
     [[nodiscard]] StreamSlot* findActiveSlot(std::int32_t streamId) noexcept;
     [[nodiscard]] const StreamSlot* findActiveSlot(std::int32_t streamId) const noexcept;
 
@@ -133,6 +137,10 @@ private:
     Http2Response m_scratchResponse {};
     std::array<StreamSlot, kMaxSlots> m_slots {};
     std::size_t m_activeCount {0};
+
+    /// Largest distance (in slots) between any open stream and its home slot.
+    /// Lookups only need to check this many slots past the home slot.
+    std::size_t m_maxProbeDistance {0};
 };
 
 #endif // STREAM_MANAGER_HPP_

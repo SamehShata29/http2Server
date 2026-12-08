@@ -76,3 +76,63 @@ TEST(StreamManagerTest, EnforcesMaxPayloadGuardWith413ProblemDetails) {
     mgr.onStreamClose(3, 0U);
     EXPECT_EQ(mgr.activeStreamCount(), 0U);
 }
+
+// Regression test: streams 1, 513 and 1025 all hash to slot 0 ((id >> 1) & 255 == 0).
+// Before the fix, stream 513 was silently dropped while stream 1 was still open.
+TEST(StreamManagerTest, StreamsSharingAHomeSlotAreAllDispatched) {
+    DispatchRecorder recorder {};
+    StreamManager mgr {};
+    ASSERT_TRUE(mgr.init(&DispatchRecorder::onRequest, &recorder));
+    mgr.setConnectionContext(101, 0U);
+
+    mgr.onStreamBegin(1);                 // slow request: stays open
+    mgr.onHeader(1, ":method", "GET");
+
+    mgr.onStreamBegin(513);               // same home slot as stream 1
+    mgr.onHeader(513, ":method", "GET");
+    mgr.onRequestComplete(513);
+    EXPECT_EQ(recorder.appCallCount, 1);
+    EXPECT_EQ(recorder.bodyByStream.count(513), 1U);
+
+    mgr.onStreamBegin(1025);              // third stream on the same home slot
+    mgr.onRequestComplete(1025);
+    EXPECT_EQ(recorder.appCallCount, 2);
+    EXPECT_EQ(mgr.activeStreamCount(), 3U);
+
+    // Close the middle stream of the chain: 1025 must still be found behind the empty slot.
+    mgr.onStreamClose(513, 0U);
+    EXPECT_FALSE(mgr.isStreamOpen(513));
+    EXPECT_TRUE(mgr.isStreamOpen(1025));
+    EXPECT_TRUE(mgr.isStreamOpen(1));
+
+    mgr.onRequestComplete(1);             // the slow stream still completes normally
+    EXPECT_EQ(recorder.appCallCount, 3);
+
+    mgr.onStreamClose(1, 0U);
+    mgr.onStreamClose(1025, 0U);
+    EXPECT_EQ(mgr.activeStreamCount(), 0U);
+}
+
+// Worst case: kMaxSlots open streams that all share one home slot.
+TEST(StreamManagerTest, AllSlotsUsableWhenEveryStreamSharesOneHomeSlot) {
+    DispatchRecorder recorder {};
+    StreamManager mgr {};
+    ASSERT_TRUE(mgr.init(&DispatchRecorder::onRequest, &recorder));
+    mgr.setConnectionContext(101, 0U);
+
+    constexpr std::int32_t kStride = 2 * static_cast<std::int32_t>(StreamManager::kMaxSlots); // 512
+    for (std::size_t i = 0; i < StreamManager::kMaxSlots; ++i) {
+        mgr.onStreamBegin(1 + kStride * static_cast<std::int32_t>(i));
+    }
+    EXPECT_EQ(mgr.activeStreamCount(), StreamManager::kMaxSlots);
+
+    for (std::size_t i = 0; i < StreamManager::kMaxSlots; ++i) {
+        mgr.onRequestComplete(1 + kStride * static_cast<std::int32_t>(i));
+    }
+    EXPECT_EQ(recorder.appCallCount, static_cast<int>(StreamManager::kMaxSlots));
+
+    for (std::size_t i = 0; i < StreamManager::kMaxSlots; ++i) {
+        mgr.onStreamClose(1 + kStride * static_cast<std::int32_t>(i), 0U);
+    }
+    EXPECT_EQ(mgr.activeStreamCount(), 0U);
+}
