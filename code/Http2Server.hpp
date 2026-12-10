@@ -16,6 +16,8 @@
 #include <memory>
 #include <vector>
 
+namespace http2::server {
+
 /**
  * @file Http2Server.hpp
  * @brief 5G Core Service-Based Interface (SBI) Ultra-Low-Latency HTTP/2 (h2c) server.
@@ -145,5 +147,7 @@ private:
     std::atomic<bool> m_draining {false};
     std::unique_ptr<TcpServer> m_transport {}; ///< Created last in start(), closed first in stop().
 };
+
+} // namespace http2::server
 
 #endif // HTTP2_SERVER_HPP_

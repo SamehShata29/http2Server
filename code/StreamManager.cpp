@@ -7,6 +7,8 @@
 
 #include <algorithm>
 
+namespace http2::server {
+
 namespace {
 
 [[nodiscard]] constexpr std::size_t slotIndexFor(std::int32_t streamId) noexcept {
@@ -256,3 +258,5 @@ const StreamManager::StreamSlot* StreamManager::findActiveSlot(std::int32_t stre
     const std::size_t idx = findSlotIndex(streamId);
     return (idx == kNoSlot) ? nullptr : &m_slots[idx];
 }
+
+} // namespace http2::server

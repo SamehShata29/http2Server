@@ -17,6 +17,8 @@
 #include <thread>
 #include <vector>
 
+using namespace http2::server;
+
 TEST(Http2ServerConfigTest, Validates5gSbiConfiguration) {
     Http2ServerConfig cfg {};
     EXPECT_FALSE(cfg.isValid());

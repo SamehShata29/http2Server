@@ -12,6 +12,8 @@
 #include <thread>
 #include <utility>
 
+namespace http2::server {
+
 namespace {
 
 constexpr std::uint32_t kHttp2InternalError = 0x2U; ///< RFC 9113 section 7 INTERNAL_ERROR.
@@ -573,3 +575,5 @@ void Http2Server::onSessionPingAck(void* userContext,
     auto* session = static_cast<ClientSession*>(userContext);
     session->owner->handlePingAck(*session, opaquePayload);
 }
+
+} // namespace http2::server

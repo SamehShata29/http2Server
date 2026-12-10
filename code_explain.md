@@ -57,6 +57,8 @@ code/
 #include "Http2Server.hpp"
 #include <thread>
 
+using namespace http2::server;   // every server type lives in this namespace
+
 void onSbiRequest(void* userCtx,
                   const Http2Request& req,
                   Http2Response& resp) noexcept {

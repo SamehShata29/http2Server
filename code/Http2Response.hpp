@@ -1,5 +1,5 @@
-#ifndef HTTP2_RESPONSE_HPP_
-#define HTTP2_RESPONSE_HPP_
+#ifndef HTTP2_SERVER_HTTP2_RESPONSE_HPP_
+#define HTTP2_SERVER_HTTP2_RESPONSE_HPP_
 
 #include "SbiProblemDetails.hpp"
 #include "nghttp2/IHttp2Engine.hpp"
@@ -10,6 +10,8 @@
 #include <cstring>
 #include <string_view>
 #include <vector>
+
+namespace http2::server {
 
 /**
  * @file Http2Response.hpp
@@ -232,4 +234,6 @@ private:
     std::size_t m_staticBodySize {0};
 };
 
-#endif // HTTP2_RESPONSE_HPP_
+} // namespace http2::server
+
+#endif // HTTP2_SERVER_HTTP2_RESPONSE_HPP_

@@ -1,10 +1,12 @@
-#ifndef SBI_PROBLEM_DETAILS_HPP_
-#define SBI_PROBLEM_DETAILS_HPP_
+#ifndef HTTP2_SERVER_SBI_PROBLEM_DETAILS_HPP_
+#define HTTP2_SERVER_SBI_PROBLEM_DETAILS_HPP_
 
 #include <cstddef>
 #include <cstring>
 #include <string_view>
 #include <vector>
+
+namespace http2::server {
 
 /**
  * @file SbiProblemDetails.hpp
@@ -99,4 +101,6 @@ struct SbiProblemDetails {
     }
 };
 
-#endif // SBI_PROBLEM_DETAILS_HPP_
+} // namespace http2::server
+
+#endif // HTTP2_SERVER_SBI_PROBLEM_DETAILS_HPP_
