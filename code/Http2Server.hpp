@@ -140,6 +140,7 @@ private:
     void* m_userContext {nullptr};
 
     AsyncResponseQueue m_asyncQueue {};
+    Http2Response m_timeoutResponse {}; ///< 504 TIMED_OUT_REQUEST, built once in start().
     std::vector<std::unique_ptr<ClientSession>> m_sessions {};
     std::uint64_t m_pingSequence {0};
 

@@ -23,6 +23,24 @@ inline constexpr std::string_view kProblemJsonMediaType = "application/problem+j
 } // namespace SbiHeaders
 
 /**
+ * @brief Constant ProblemDetails bodies for the errors the server sends itself.
+ *
+ * Byte-identical to what @ref SbiProblemDetails::serializeTo writes for the same fields (a unit test
+ * checks this), but sent with @c Http2Response::setProblemDetailsStatic: no encoding, no allocation.
+ */
+namespace SbiErrorBodies {
+inline constexpr std::string_view kPayloadTooLarge =
+    R"({"status":413,"title":"Payload Too Large",)"
+    R"("detail":"Request payload exceeds maximum configured SBI body size","cause":"PAYLOAD_TOO_LARGE"})";
+inline constexpr std::string_view kCongestion =
+    R"({"status":503,"title":"Service Unavailable",)"
+    R"("detail":"5G NF is experiencing overload; retry on alternate NF instance","cause":"CONGESTION"})";
+inline constexpr std::string_view kTimedOutRequest =
+    R"({"status":504,"title":"Gateway Timeout",)"
+    R"("detail":"5G NF did not produce a response within the maximum response time","cause":"TIMED_OUT_REQUEST"})";
+} // namespace SbiErrorBodies
+
+/**
  * @struct SbiProblemDetails
  * @brief Standard 3GPP TS 29.571 / RFC 7807 ProblemDetails payload descriptor for 5G SBI errors.
  */

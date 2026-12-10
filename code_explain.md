@@ -38,7 +38,7 @@ code/
 │   ├── IHttp2Engine.hpp       #   Pure C++ server engine & listener interfaces
 │   └── nghttp2Engine.hpp/.cpp #   libnghttp2 server session, PING, GOAWAY, RST_STREAM
 │
-├── SbiProblemDetails.hpp      # Layer 3: 3GPP TS 29.571 ProblemDetails & 3gpp-sbi-* constants
+├── SbiProblemDetails.hpp      # Layer 3: 3GPP TS 29.571 ProblemDetails, 3gpp-sbi-* constants, constant 413/503/504 bodies
 ├── AsyncResponseQueue.hpp     #   Pre-allocated Vyukov lock-free MPSC ring buffer
 ├── Http2ServerConfig.hpp      #   HTTP/2 SETTINGS, overload/payload limits, PING intervals
 ├── Http2Request.hpp           #   Decoded request arena + connectionId + 3gpp-sbi-* helpers

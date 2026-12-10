@@ -53,6 +53,12 @@ bool Http2Server::start(RequestCallback callback, void* userContext) noexcept {
         return false;
     }
 
+    // Built once here, so an expired deadline costs no encoding or allocation on the I/O thread.
+    m_timeoutResponse.reserve(256, 0);
+    if (!m_timeoutResponse.setProblemDetailsStatic(504, SbiErrorBodies::kTimedOutRequest)) {
+        return false;
+    }
+
     try {
         m_sessions.resize(m_config.tcpConfig.maxConnections);
     } catch (...) {
@@ -463,18 +469,11 @@ void Http2Server::expireDeferredStreams(ClientSession& session, std::uint64_t no
         return;
     }
 
-    // If the ProblemDetails body cannot be built (out of memory), the 504 status is still sent.
-    Http2Response timeoutResponse {};
-    (void)timeoutResponse.setProblemDetails(
-        504,
-        "TIMED_OUT_REQUEST",
-        "Gateway Timeout",
-        "5G NF did not produce a response within the maximum response time");
 
     bool ok = true;
     for (std::size_t i = 0; i < count && ok; ++i) {
         // If the 504 cannot be queued, reset only this stream; if that fails too, close the connection.
-        ok = submitSessionResponse(session, expired[i], timeoutResponse) ||
+        ok = submitSessionResponse(session, expired[i], m_timeoutResponse) ||
              session.engine.submitRstStream(expired[i], kHttp2InternalError);
     }
 
@@ -490,11 +489,7 @@ void Http2Server::handleRequestComplete(ClientSession& session,
                                         const Http2Request& request,
                                         Http2Response& response) noexcept {
     if (isOverloadedForRequest(session, request)) [[unlikely]] {
-        (void)response.setProblemDetails(
-            503,
-            "CONGESTION",
-            "Service Unavailable",
-            "5G NF is experiencing overload; retry on alternate NF instance");
+        (void)response.setProblemDetailsStatic(503, SbiErrorBodies::kCongestion);
         (void)submitSessionResponse(session, request.streamId, response);
         return;
     }
