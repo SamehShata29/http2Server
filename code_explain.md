@@ -1,6 +1,6 @@
 # 5G Core SBI Ultra-Low-Latency (ULL) HTTP/2 Server — Guide
 
-This document explains how this C++20 Linux HTTP/2 cleartext (`h2c`) server is built for **5G Core Service-Based Interface (SBI)** workloads (3GPP TS 29.500 / TS 29.571), matching the 3-layer architecture of `TcpClient`.
+This document explains how this C++23 Linux HTTP/2 cleartext (`h2c`) server is built for **5G Core Service-Based Interface (SBI)** workloads (3GPP TS 29.500 / TS 29.571), matching the 3-layer architecture of `TcpClient`.
 
 ---
 
@@ -95,6 +95,15 @@ void onSbiRequest(void* userCtx,
 ```
 
 ### Building & Testing
+Requires GCC 13+ (C++23) and CMake 3.20+. nghttp2 is a git submodule (`git submodule update --init` once after cloning).
 ```bash
 ./build.sh test
 ```
+
+### Using the Server from Another Project
+`code/CMakeLists.txt` builds the server as the static library **`http2_server_lib`** (everything except `main.cpp`); `http2_server` and the unit tests link it. Another CMake project (e.g. the SBI layer or an NF such as the AMF) adds the `code` directory and links the library:
+```cmake
+add_subdirectory(path/to/http2Server/code EXCLUDE_FROM_ALL)
+target_link_libraries(my_nf PRIVATE http2_server_lib)
+```
+All server types are in `namespace http2::server`, so the server and `TcpClient` (in `http2::client`) can be linked into the same program.
